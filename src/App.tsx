@@ -123,6 +123,42 @@ export default function App() {
   // 当前翻译请求的 AbortController，用于“取消翻译”
   const translateAbortRef = useRef<AbortController | null>(null)
 
+  // 进度写库防抖：翻页只更新内存书架，停止翻页后再写 IndexedDB。
+  // 避免连续翻页时反复重写整包 ArrayBuffer，把翻页动画卡掉。
+  const progressTimerRef = useRef<number | undefined>(undefined)
+  const pendingProgressRef = useRef<{
+    comic: CachedComic
+    pageIndex: number
+    totalPages: number
+  } | null>(null)
+
+  const writeProgress = useCallback(() => {
+    const pending = pendingProgressRef.current
+    pendingProgressRef.current = null
+    if (!pending) return
+    void saveComic({
+      ...pending.comic,
+      pageIndex: pending.pageIndex,
+      totalPages: pending.totalPages,
+    }).catch(() => {
+      /* 忽略写库失败 */
+    })
+  }, [])
+
+  const flushProgress = useCallback(
+    (immediate = false) => {
+      window.clearTimeout(progressTimerRef.current)
+      if (!pendingProgressRef.current) return
+      // 动画/交互期间不抢主线程，空闲时再写；返回书架或页面隐藏时立即写
+      if (!immediate && typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(writeProgress, { timeout: 1500 })
+      } else {
+        writeProgress()
+      }
+    },
+    [writeProgress],
+  )
+
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(configs))
   }, [configs])
@@ -151,20 +187,25 @@ export default function App() {
   }, [])
 
   /** 打开阅读层：设好页面后挂载并触发 slide-in（双 rAF 与设置页动画同款） */
-  const openReader = useCallback((urls: string[], id: string | null, idx: number) => {
-    setPages(urls)
-    setPageIndex(idx)
-    setCurrentId(id)
-    setResult(null)
-    setError(null)
-    setSelectionActive(false)
-    setImportError(null)
-    setReaderNonce((n) => n + 1)
-    setReaderMounted(true)
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => setReaderIn(true))
-    })
-  }, [])
+  const openReader = useCallback(
+    (urls: string[], id: string | null, idx: number) => {
+      // 切书前先把上一本的进度落库
+      flushProgress(true)
+      setPages(urls)
+      setPageIndex(idx)
+      setCurrentId(id)
+      setResult(null)
+      setError(null)
+      setSelectionActive(false)
+      setImportError(null)
+      setReaderNonce((n) => n + 1)
+      setReaderMounted(true)
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => setReaderIn(true))
+      })
+    },
+    [flushProgress],
+  )
 
   const handleImport = useCallback(
     async (file: File) => {
@@ -227,18 +268,35 @@ export default function App() {
   const handleDismiss = useCallback(() => setResult(null), [])
   const handleErrorDismiss = useCallback(() => setError(null), [])
 
-  // 翻页时同步写入对应漫画的进度
+  // 翻页时只更新内存书架；进度写库防抖 800ms，避免连续翻页重写整包数据
   useEffect(() => {
     if (!currentId || !pages.length) return
     setShelf((prev) =>
       prev.map((c) => (c.id === currentId ? { ...c, pageIndex, totalPages: pages.length } : c)),
     )
     const target = shelf.find((c) => c.id === currentId)
-    if (target) {
-      void saveComic({ ...target, pageIndex, totalPages: pages.length }).catch(() => {})
+    if (!target) return
+    pendingProgressRef.current = {
+      comic: target,
+      pageIndex,
+      totalPages: pages.length,
     }
+    window.clearTimeout(progressTimerRef.current)
+    progressTimerRef.current = window.setTimeout(() => flushProgress(), 800)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentId, pageIndex, pages.length])
+
+  // 切后台 / 关闭页面前尽量把进度落库
+  useEffect(() => {
+    const onHide = () => {
+      if (document.visibilityState === 'hidden') flushProgress(true)
+    }
+    document.addEventListener('visibilitychange', onHide)
+    return () => {
+      document.removeEventListener('visibilitychange', onHide)
+      window.clearTimeout(progressTimerRef.current)
+    }
+  }, [flushProgress])
 
   // 从书架继续阅读：重建文件 → 重新解压/渲染 → 跳到上次页码
   const handleContinue = useCallback(
@@ -266,6 +324,11 @@ export default function App() {
   // 从书架删除一本
   const handleDelete = useCallback(
     (id: string) => {
+      // 删除时丢弃还没写出的进度，避免把已删漫画又写回去
+      if (pendingProgressRef.current?.comic.id === id) {
+        window.clearTimeout(progressTimerRef.current)
+        pendingProgressRef.current = null
+      }
       setShelf((prev) => {
         const next = prev.filter((c) => c.id !== id)
         void saveOrder(next.map((c) => c.id)).catch(() => {})
@@ -277,10 +340,11 @@ export default function App() {
     [currentId],
   )
 
-  // 返回书架：先触发收回动画，动画结束（handleReaderTransitionEnd）后再清空状态
+  // 返回书架：先把进度落库，再触发收回动画；动画结束（handleReaderTransitionEnd）后清空状态
   const handleBack = useCallback(() => {
+    flushProgress(true)
     setReaderIn(false)
-  }, [])
+  }, [flushProgress])
   const prev = useCallback(() => setPageIndex((i) => Math.max(0, i - 1)), [])
   const next = useCallback(
     () => setPageIndex((i) => Math.min(pages.length - 1, i + 1)),
@@ -550,6 +614,8 @@ export default function App() {
           onEmptyImport={() => archiveInputRef.current?.click()}
           onPrev={prev}
           onNext={next}
+          hasPrev={false}
+          hasNext={false}
         />
 
         <input
@@ -609,6 +675,8 @@ export default function App() {
             onEmptyImport={() => archiveInputRef.current?.click()}
             onPrev={prev}
             onNext={next}
+            hasPrev={pageIndex > 0}
+            hasNext={pageIndex < pages.length - 1}
           />
 
           {/* 移动端底部翻页导航（桌面端隐藏，桌面用顶栏 nav） */}

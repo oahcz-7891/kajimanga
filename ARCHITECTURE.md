@@ -211,7 +211,7 @@ openReader: setPages + setReaderNonce(resetToken) + 双 rAF → setReaderIn(true
 | 左右热区 | hotzone buttons | `setPageIndex` |
 | 页码跳转 | PageJump（回车提交） | `setPageIndex` |
 
-动画：桌面（≥641px）直接切页；移动端「两帧法」——旧页记入 `turn`，新页先挂 `start` 类瞬移到屏幕外（借机解码），两帧后挂 `enter` 类滑入，`onTransitionEnd` / 600ms 兜底清理。翻页副作用：重置缩放 + 进度入库（`useEffect([pageIndex]) → saveComic`）。
+动画：所有屏幕尺寸统一使用 WAAPI 逐轮播放——旧页（含当时缩放状态）记入 `turn`（带自增 `id`）并作为舞台级浮层滑出，新页从视口外滑入；`useLayoutEffect([turn.id])` 在绘制前启动动画，`finished` 按 id 清理，连续点击打断上一轮也会完整播放。时长/缓动从 `styles.css` 的 `--dur-turn` / `--ease-soft` 读取。滑动判定同时看距离（屏宽 22%）与速度（≥0.35px/ms），首末页越界回弹。翻页副作用：重置缩放 + 内存进度更新；写库防抖 800ms（`saveComic`），返回书架/页面隐藏时立即 flush，避免逐页重写整包 ArrayBuffer。
 
 ### 6.3 手势状态机（缩放 / 平移）
 

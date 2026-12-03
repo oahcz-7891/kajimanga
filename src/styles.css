@@ -11,6 +11,15 @@
   --shadow: 0 8px 24px rgba(140, 149, 159, 0.2);
   --radius: 6px;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  /* 动画节奏：统一在这里调（与 iOS 风格 push/pop 对齐） */
+  --dur-layer: 0.45s;
+  --dur-turn: 0.55s;
+  --dur-zoom: 0.5s;
+  --dur-bounce: 0.4s;
+  --ease-ios: cubic-bezier(0.32, 0.72, 0, 1);
+  /* 翻页/缩放用更平缓的曲线：位移均匀铺开，不再前 1/3 时间就冲完 */
+  --ease-soft: cubic-bezier(0.33, 0, 0.2, 1);
+  --ease-bounce: cubic-bezier(0.2, 1.2, 0.3, 1);
 }
 
 * {
@@ -61,7 +70,7 @@ button {
   display: flex;
   flex-direction: column;
   background: var(--bg);
-  transition: transform 0.45s cubic-bezier(0.32, 0.72, 0, 1);
+  transition: transform var(--dur-layer) var(--ease-ios);
 }
 
 .nav-layer-back {
@@ -76,7 +85,7 @@ button {
   background: rgba(15, 15, 15, 0.34);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.45s linear;
+  transition: opacity var(--dur-layer) linear;
 }
 
 .nav-shade-show {
@@ -92,7 +101,7 @@ button {
   flex-direction: column;
   background: var(--bg);
   transform: translateX(100%);
-  transition: transform 0.45s cubic-bezier(0.32, 0.72, 0, 1);
+  transition: transform var(--dur-layer) var(--ease-ios);
   will-change: transform;
 }
 
@@ -109,7 +118,7 @@ button {
   flex-direction: column;
   background: var(--bg);
   transform: translateX(100%);
-  transition: transform 0.45s cubic-bezier(0.32, 0.72, 0, 1);
+  transition: transform var(--dur-layer) var(--ease-ios);
 }
 
 .reader-layer-open {
@@ -128,7 +137,7 @@ button {
   background: rgba(15, 15, 15, 0.34);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.45s linear;
+  transition: opacity var(--dur-layer) linear;
 }
 
 .reader-shade-show {
@@ -354,18 +363,21 @@ button {
   max-height: calc(100vh - 96px);
   max-height: calc(100dvh - 96px);
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+  -webkit-touch-callout: none;
   /* 提升为独立合成层：拖动 / 缩放只走 GPU 合成，减少 iOS 重绘制 */
   will-change: transform;
 }
 
 /* 双击缩放过渡动画（仅双击切换时启用，拖动平移无动画，保持即时） */
 .stage img.zoom-anim {
-  transition: transform 0.3s ease;
+  transition: transform var(--dur-zoom) var(--ease-soft);
 }
 
-/* 越界回弹过渡（缩放态松手复位到边界，150ms 轻过渡） */
+/* 越界回弹过渡（缩放态松手复位到边界，轻弹簧手感） */
 .stage img.zoom-bounce {
-  transition: transform 0.15s ease;
+  transition: transform var(--dur-bounce) var(--ease-bounce);
 }
 
 /* ---------- 翻页动画（推页式 transition 两帧法：不重建元素，先瞬移到屏幕外再过渡滑入） ---------- */
@@ -387,42 +399,34 @@ button {
   pointer-events: none;
 }
 
+/* 旧页沿用当前页的尺寸约束，避免前后页宽高比不同导致动画首帧被拉伸 */
 .stage .turn-old-img {
-  max-width: 100%;
-  max-height: 100%;
+  display: block;
+  max-width: calc(100vw - 32px);
+  max-width: calc(100dvw - 32px);
+  max-height: calc(100vh - 96px);
+  max-height: calc(100dvh - 96px);
   user-select: none;
+  -webkit-user-drag: none;
+  -webkit-touch-callout: none;
+  will-change: transform;
 }
 
-/* 下一页：新页从右滑入、旧页向左滑出；上一页反向 */
-.turn-new-wrap.turn-start-next {
-  transform: translateX(100%);
-}
-
-.turn-new-wrap.turn-start-prev {
-  transform: translateX(-100%);
-}
-
-.turn-new-wrap.turn-enter-next,
-.turn-new-wrap.turn-enter-prev {
-  transform: translateX(0);
-  transition: transform 0.75s cubic-bezier(0.32, 0.72, 0, 1);
-}
-
-.turn-old-wrap.turn-exit-next {
-  transform: translateX(-100%);
-  transition: transform 0.75s cubic-bezier(0.32, 0.72, 0, 1);
-}
-
-.turn-old-wrap.turn-exit-prev {
-  transform: translateX(100%);
-  transition: transform 0.75s cubic-bezier(0.32, 0.72, 0, 1);
-}
+/* 翻页的位移/时长/缓动由 MangaViewer 的 WAAPI 逐轮播放，
+   这里只保留容器布局；--dur-turn / --ease-soft 仍由 JS 读取作为调参入口 */
 
 @media (prefers-reduced-motion: reduce) {
-  .turn-new-wrap.turn-enter-next,
-  .turn-new-wrap.turn-enter-prev,
-  .turn-old-wrap.turn-exit-next,
-  .turn-old-wrap.turn-exit-prev {
+  .stage img.zoom-anim,
+  .stage img.zoom-bounce {
+    transition: none;
+  }
+
+  /* 阅读层 / 设置页的 push-pop 也遵循系统「减少动态效果」 */
+  .nav-layer,
+  .nav-layer-front,
+  .reader-layer,
+  .nav-shade,
+  .reader-shade {
     transition: none;
   }
 }
@@ -1469,7 +1473,8 @@ button {
     padding: 6px 6px calc(52px + env(safe-area-inset-bottom, 0px));
   }
 
-  .stage img {
+  .stage img,
+  .stage .turn-old-img {
     max-width: calc(100vw - 12px);
     max-width: calc(100dvw - 12px);
     max-height: calc(100vh - 122px - env(safe-area-inset-bottom, 0px));
