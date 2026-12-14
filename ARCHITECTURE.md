@@ -346,14 +346,16 @@ flowchart LR
     F --> C["clearTranslationCache 清缓存"]
 ```
 
-**思考档位**（`thinkingParams`，按服务商差异传参）：
+**思考档位**（`thinkingParams`，四个服务商统一 `off / low / medium / high / max`，默认 `off`）：
 
-| 服务商 | 档位 | 关闭思考时的传参 |
+| 服务商 | 关闭思考（off） | low / medium / high / max |
 |---|---|---|
-| DeepSeek | off / low / high / max | `thinking:{type:'disabled'}`（显式关闭，防默认思考） |
-| Qwen | off / on | `enable_thinking:false` |
-| Kimi | off / on | 不传（默认不思考） |
-| 自定义 | off / low / medium / high | 不传 |
+| DeepSeek | `thinking:{type:'disabled'}`（显式关闭，防默认思考） | `thinking:{type:'enabled'}` + `reasoning_effort` 原样透传 |
+| Qwen | `enable_thinking:false` | `enable_thinking:true` + `reasoning_effort` 原样透传 |
+| Kimi | 不传 | `reasoning_effort` 原样透传（K3 不支持 `thinking` 参数） |
+| 自定义 | 不传 | `reasoning_effort` 原样透传 |
+
+档位不随所选模型变化，由服务端按官方映射兜底（DeepSeek/Qwen4 `medium`→`high`、Qwen3.8 `high`/`max`→`xhigh` 等）。
 
 **应用设置**（`kajimanga.app.v1`）：
 

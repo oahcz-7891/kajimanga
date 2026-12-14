@@ -41,12 +41,16 @@ export const PROVIDERS: Record<ProviderKey, { label: string; baseUrl: string; pl
   },
 }
 
-/** 各服务商支持的思考档位（只显示其实际支持的值；DeepSeek 官方为 low/high/max，无 medium） */
+/** 思考档位：四个服务商统一五档，默认第一项 off。
+ * 档位不随所选模型变化，原样透传给服务端，由各家官方映射兜底
+ * （如 DeepSeek medium → high、Qwen3.8 high/max → xhigh） */
+const THINKING_LEVELS: ThinkingStrength[] = ['off', 'low', 'medium', 'high', 'max']
+
 export const PROVIDER_THINKING: Record<ProviderKey, ThinkingStrength[]> = {
-  deepseek: ['off', 'low', 'high', 'max'],
-  qwen: ['off', 'on'],
-  kimi: ['off', 'on'],
-  custom: ['off', 'low', 'medium', 'high'],
+  deepseek: THINKING_LEVELS,
+  qwen: THINKING_LEVELS,
+  kimi: THINKING_LEVELS,
+  custom: THINKING_LEVELS,
 }
 
 export const THINKING_LABELS: Record<ThinkingStrength, string> = {
@@ -205,20 +209,22 @@ function hasBadString(s: unknown): boolean {
 }
 
 /** 根据服务商和思考强度生成请求体里的参数。
- * off 时也要显式关闭（部分新模型默认思考，不传参数相当于保持思考） */
+ * off 时也要显式关闭（部分新模型默认思考，不传参数相当于保持思考）；
+ * 其余档位原样透传，由服务端按官方映射兜底 */
 function thinkingParams(provider: ProviderKey, thinking: ThinkingStrength): Record<string, unknown> {
+  const off = thinking === 'off'
   switch (provider) {
     case 'deepseek':
-      return thinking === 'off'
+      return off
         ? { thinking: { type: 'disabled' } }
         : { thinking: { type: 'enabled' }, reasoning_effort: thinking }
     case 'qwen':
-      return thinking === 'off' ? { enable_thinking: false } : { enable_thinking: true }
+      return off ? { enable_thinking: false } : { enable_thinking: true, reasoning_effort: thinking }
     case 'kimi':
-      // Kimi 默认不思考，开启时才需要显式传参
-      return thinking === 'off' ? {} : { thinking: { type: 'enabled' } }
+      // K3 系列不支持 thinking 参数，只能用 reasoning_effort
+      return off ? {} : { reasoning_effort: thinking }
     default:
-      return thinking === 'off' ? {} : { reasoning_effort: thinking }
+      return off ? {} : { reasoning_effort: thinking }
   }
 }
 
