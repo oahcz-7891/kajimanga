@@ -4,7 +4,7 @@ import {
   GearIcon,
   XIcon,
 } from '@primer/octicons-react'
-import type { TransPhase } from '../lib/types'
+import type { ReaderAction, SelectionMode, TransPhase } from '../lib/types'
 import PixelK from './PixelK'
 import PageJump from './PageJump'
 
@@ -12,9 +12,11 @@ interface ToolbarProps {
   hasPages: boolean
   pageIndex: number
   totalPages: number
-  selectionActive: boolean
+  /** 顶栏主按钮功能（设置里切换识图 / 截图） */
+  action: ReaderAction
+  selectionMode: SelectionMode
   phase: TransPhase
-  onTranslate: () => void
+  onStartAction: () => void
   onPrev: () => void
   onNext: () => void
   onJumpTo: (pageIndex: number) => void
@@ -28,9 +30,10 @@ export default function Toolbar(props: ToolbarProps) {
     hasPages,
     pageIndex,
     totalPages,
-    selectionActive,
+    action,
+    selectionMode,
     phase,
-    onTranslate,
+    onStartAction,
     onPrev,
     onNext,
     onJumpTo,
@@ -82,21 +85,29 @@ export default function Toolbar(props: ToolbarProps) {
         </div>
 
         {hasPages &&
-          (selectionActive ? (
+          (selectionMode ? (
             <button className="btn" onClick={onCancelSelection}>
-              <XIcon size={16} /> 取消选区
+              <XIcon size={16} />
+              {selectionMode === 'screenshot' ? '取消截图' : '取消选区'}
             </button>
           ) : (
             <button
               className={`btn${phase === 'idle' ? ' primary' : ''}`}
-              onClick={onTranslate}
+              onClick={onStartAction}
               disabled={phase !== 'idle'}
+              title={
+                action === 'screenshot'
+                  ? '框选截图（PC 复制 / iOS 存相册）'
+                  : '框选识图并翻译'
+              }
             >
               {phase === 'recognizing'
                 ? '识图中…'
                 : phase === 'translating'
                   ? '翻译中…'
-                  : '识图'}
+                  : action === 'screenshot'
+                    ? '截图'
+                    : '识图'}
             </button>
           ))}
 

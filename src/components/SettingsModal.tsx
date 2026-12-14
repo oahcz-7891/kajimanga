@@ -1,6 +1,6 @@
 import { XIcon } from '@primer/octicons-react'
 import SettingsForm from './SettingsForm'
-import type { AppSettings, ConfigMap, ProviderKey } from '../lib/types'
+import type { AppSettings, ConfigMap, ProviderKey, ReaderAction } from '../lib/types'
 
 interface Props {
   configs: ConfigMap
@@ -8,6 +8,8 @@ interface Props {
   appSettings: AppSettings
   onSave: (c: ConfigMap, provider: ProviderKey) => void
   onAppSettingsSave: (s: AppSettings) => void
+  /** 顶栏主按钮修改后立即生效（不等保存） */
+  onReaderActionChange: (action: ReaderAction) => void
   onClose: () => void
 }
 
@@ -17,6 +19,7 @@ export default function SettingsModal({
   appSettings,
   onSave,
   onAppSettingsSave,
+  onReaderActionChange,
   onClose,
 }: Props) {
   return (
@@ -35,6 +38,7 @@ export default function SettingsModal({
             appSettings={appSettings}
             onSave={onSave}
             onAppSettingsSave={onAppSettingsSave}
+            onReaderActionChange={onReaderActionChange}
             onClose={onClose}
           />
         </div>

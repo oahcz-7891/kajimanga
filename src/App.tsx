@@ -27,8 +27,20 @@ import {
   type DisplayRect,
   type LocalTranslateResult,
   type ProviderKey,
+  type ReaderAction,
+  type SelectionMode,
   type ThinkingStrength,
 } from './lib/types'
+import {
+  copyCanvasToClipboard,
+  downloadCanvas,
+  makeScreenshotName,
+  makeShareImage,
+  screenshotSink,
+  shareImage,
+  type ClipboardCopyResult,
+  type ShareImage,
+} from './lib/screenshot'
 
 const STORAGE_KEY = 'kajimanga.config.v2'
 const STORAGE_PROVIDER_KEY = 'kajimanga.provider.v1'
@@ -39,12 +51,38 @@ function loadAppSettings(): AppSettings {
     const raw = localStorage.getItem(APP_SETTINGS_KEY)
     if (raw) {
       const saved = JSON.parse(raw) as Partial<AppSettings>
-      return { ...DEFAULT_APP_SETTINGS, ...saved }
+      return {
+        ...DEFAULT_APP_SETTINGS,
+        ...saved,
+        // 老数据 / 非法值回退到翻译，避免顶栏主按钮失效
+        readerAction: normalizeReaderAction(saved),
+      }
     }
   } catch {
     /* ignore */
   }
   return { ...DEFAULT_APP_SETTINGS }
+}
+
+/** 把可能缺失 / 非法的 readerAction 归一化，避免旧状态或旧缓存导致按钮失效 */
+function normalizeReaderAction(s: Partial<AppSettings>): ReaderAction {
+  return s.readerAction === 'screenshot' ? 'screenshot' : 'translate'
+}
+
+/** PC 剪贴板失败时给用户看的具体原因 */
+function clipboardFailureText(res: ClipboardCopyResult): string {
+  switch (res.reason) {
+    case 'insecure':
+      return '剪贴板不可用：请用 localhost 或 HTTPS 打开'
+    case 'unsupported':
+      return '当前浏览器不支持图片剪贴板'
+    case 'denied':
+      return '剪贴板权限被拒绝，请点击页面后重试'
+    case 'encode':
+      return '截图编码失败，请重新框选'
+    default:
+      return res.errorName ? `截图复制失败（${res.errorName}）` : '截图复制失败，请重试'
+  }
 }
 
 /** 生成书籍 id：优先 crypto.randomUUID，老 iOS / 非 https 环境走兜底 */
@@ -99,7 +137,8 @@ function loadConfigs(): ConfigMap {
 export default function App() {
   const [pages, setPages] = useState<string[]>([])
   const [pageIndex, setPageIndex] = useState(0)
-  const [selectionActive, setSelectionActive] = useState(false)
+  /** 当前框选模式：null=未框选 / translate=识图翻译 / screenshot=截图 */
+  const [selectionMode, setSelectionMode] = useState<SelectionMode>(null)
   /** 两步流程进行状态：idle=无 / recognizing=识别中 / translating=翻译中 */
   const [phase, setPhase] = useState<'idle' | 'recognizing' | 'translating'>('idle')
   const [importing, setImporting] = useState(false)
@@ -108,6 +147,21 @@ export default function App() {
   const [currentId, setCurrentId] = useState<string | null>(null)
   const [result, setResult] = useState<LocalTranslateResult | null>(null)
   const [error, setError] = useState<string | null>(null)
+  /** 截图结果提示（已复制 / 失败等），2 秒后自动消失 */
+  const [screenshotNotice, setScreenshotNotice] = useState<{
+    text: string
+    tone: 'success' | 'error'
+  } | null>(null)
+  /** iOS 分享不可用 / PC 复制失败时的预览层 */
+  const [shotPreview, setShotPreview] = useState<{
+    url: string
+    /** album=iOS 保存到相册；copy=PC 右键复制 / 重试 */
+    mode: 'album' | 'copy'
+  } | null>(null)
+  /** PC 复制失败后「重试复制」复用同一张 canvas */
+  const lastShotCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  /** iOS 预览层「保存到相册」复用同一份分享文件 */
+  const lastShareImageRef = useRef<ShareImage | null>(null)
   const [configs, setConfigs] = useState<ConfigMap>(loadConfigs)
   const [provider, setProvider] = useState<ProviderKey>(loadProvider)
   const [appSettings, setAppSettings] = useState<AppSettings>(loadAppSettings)
@@ -122,6 +176,24 @@ export default function App() {
   const archiveInputRef = useRef<HTMLInputElement>(null)
   // 当前翻译请求的 AbortController，用于“取消翻译”
   const translateAbortRef = useRef<AbortController | null>(null)
+  // 截图结果提示定时器
+  const screenshotNoticeTimerRef = useRef<number | undefined>(undefined)
+
+  const showScreenshotNotice = useCallback(
+    (text: string, tone: 'success' | 'error' = 'success') => {
+      setScreenshotNotice({ text, tone })
+      window.clearTimeout(screenshotNoticeTimerRef.current)
+      screenshotNoticeTimerRef.current = window.setTimeout(
+        () => setScreenshotNotice(null),
+        2200,
+      )
+    },
+    [],
+  )
+
+  useEffect(() => {
+    return () => window.clearTimeout(screenshotNoticeTimerRef.current)
+  }, [])
 
   // 进度写库防抖：翻页只更新内存书架，停止翻页后再写 IndexedDB。
   // 避免连续翻页时反复重写整包 ArrayBuffer，把翻页动画卡掉。
@@ -196,7 +268,10 @@ export default function App() {
       setCurrentId(id)
       setResult(null)
       setError(null)
-      setSelectionActive(false)
+      setSelectionMode(null)
+      setShotPreview(null)
+      lastShotCanvasRef.current = null
+      lastShareImageRef.current = null
       setImportError(null)
       setReaderNonce((n) => n + 1)
       setReaderMounted(true)
@@ -257,14 +332,110 @@ export default function App() {
     [handleImport, openReader],
   )
 
-  const handleTranslate = useCallback(() => {
-    if (!pages.length) return
+  // 顶栏主按钮：按设置进入识图翻译或截图框选
+  const readerAction = normalizeReaderAction(appSettings)
+  const handleStartAction = useCallback(() => {
+    if (!pages.length || phase !== 'idle') return
     setResult(null)
     setError(null)
-    setSelectionActive(true)
-  }, [pages.length])
+    setSelectionMode(readerAction)
+  }, [pages.length, phase, readerAction])
 
-  const handleCancel = useCallback(() => setSelectionActive(false), [])
+  const handleCancel = useCallback(() => setSelectionMode(null), [])
+
+  // 顶栏主按钮设置「即时生效」：不等保存，避免移动端点返回后设置仍没应用
+  const handleReaderActionChange = useCallback((action: ReaderAction) => {
+    setAppSettings((s) => ({ ...s, readerAction: action }))
+    setSelectionMode(null)
+  }, [])
+
+  // 截图完成：PC 写剪贴板；iOS 调系统分享面板存相册；失败下载 / 预览
+  const handleScreenshotCrop = useCallback(
+    (canvas: HTMLCanvasElement) => {
+      setSelectionMode(null)
+      setShotPreview(null)
+      lastShotCanvasRef.current = canvas
+      lastShareImageRef.current = null
+      const name = makeScreenshotName(pageIndex + 1)
+      if (screenshotSink() === 'album') {
+        const image = makeShareImage(canvas, name)
+        if (!image) {
+          downloadCanvas(canvas, name)
+          showScreenshotNotice('无法生成分享图片，已下载截图')
+          return
+        }
+        lastShareImageRef.current = image
+        void shareImage(image).then((res) => {
+          if (res === 'unsupported' || res === 'failed') {
+            // 非 HTTPS / 浏览器不支持分享：展示预览，长按图片或点按钮保存到相册
+            setShotPreview({ url: image.dataUrl, mode: 'album' })
+          } else {
+            // shared / canceled：不需要保留分享文件
+            lastShareImageRef.current = null
+          }
+        })
+        return
+      }
+      void copyCanvasToClipboard(canvas).then((res) => {
+        if (res.ok) {
+          showScreenshotNotice('截图已复制到剪贴板')
+          return
+        }
+        // PC 端只复制，不自动下载；失败时给出具体原因 + 预览（右键复制 / 重试）
+        showScreenshotNotice(clipboardFailureText(res), 'error')
+        try {
+          setShotPreview({
+            url: canvas.toDataURL('image/png'),
+            mode: 'copy',
+          })
+        } catch {
+          /* 预览生成失败时只保留错误提示 */
+        }
+      })
+    },
+    [pageIndex, showScreenshotNotice],
+  )
+
+  const closeShotPreview = useCallback(() => {
+    setShotPreview(null)
+    lastShotCanvasRef.current = null
+    lastShareImageRef.current = null
+  }, [])
+
+  // PC 复制失败后重试：这次由按钮点击直接触发，用户手势更完整
+  const retryScreenshotCopy = useCallback(() => {
+    const canvas = lastShotCanvasRef.current
+    if (!canvas) {
+      showScreenshotNotice('没有可重试的截图', 'error')
+      return
+    }
+    void copyCanvasToClipboard(canvas).then((res) => {
+      if (res.ok) {
+        closeShotPreview()
+        showScreenshotNotice('截图已复制到剪贴板')
+      } else {
+        showScreenshotNotice(clipboardFailureText(res), 'error')
+      }
+    })
+  }, [closeShotPreview, showScreenshotNotice])
+
+  // iOS 预览层「保存到相册」：用按钮点击的新手势重新调分享面板
+  const savePreviewToAlbum = useCallback(() => {
+    const image = lastShareImageRef.current
+    if (!image) {
+      showScreenshotNotice('没有可保存的截图', 'error')
+      return
+    }
+    void shareImage(image).then((res) => {
+      if (res === 'shared') {
+        closeShotPreview()
+      } else if (res === 'unsupported' || res === 'failed') {
+        showScreenshotNotice('无法打开分享面板，请长按图片选择「存储图像」', 'error')
+      }
+      // canceled：用户取消分享，保留预览层
+    })
+  }, [closeShotPreview, showScreenshotNotice])
+
   const handleDismiss = useCallback(() => setResult(null), [])
   const handleErrorDismiss = useCallback(() => setError(null), [])
 
@@ -345,11 +516,14 @@ export default function App() {
     flushProgress(true)
     setReaderIn(false)
   }, [flushProgress])
-  const prev = useCallback(() => setPageIndex((i) => Math.max(0, i - 1)), [])
-  const next = useCallback(
-    () => setPageIndex((i) => Math.min(pages.length - 1, i + 1)),
-    [pages.length],
-  )
+  const prev = useCallback(() => {
+    setSelectionMode(null)
+    setPageIndex((i) => Math.max(0, i - 1))
+  }, [])
+  const next = useCallback(() => {
+    setSelectionMode(null)
+    setPageIndex((i) => Math.min(pages.length - 1, i + 1))
+  }, [pages.length])
 
   // 设置保存：同时同步配置表和当前供应商
   const handleSaveSettings = useCallback((map: ConfigMap, p: ProviderKey) => {
@@ -403,7 +577,7 @@ export default function App() {
         setResult(null)
         setError(null)
         setPhase('idle')
-        setSelectionActive(false)
+        setSelectionMode(null)
         setImportError(null)
         setReaderMounted(false)
       }
@@ -428,7 +602,7 @@ export default function App() {
       pageKey?: string,
     ) => {
       lastCropRef.current = { dataUrl, rect, pageKey }
-      setSelectionActive(false)
+      setSelectionMode(null)
       const settings = configs[provider]
       if (!settings.apiKey) {
         setError('请先在设置里填写 API Key')
@@ -557,10 +731,15 @@ export default function App() {
     translateAbortRef.current?.abort()
     translateAbortRef.current = null
     setPhase('idle')
-    setSelectionActive(false)
+    setSelectionMode(null)
   }, [])
 
   const current = pages[pageIndex]
+  // iOS 预览层是否还能调起分享面板（HTTP / 老浏览器不可用）
+  const canSaveToAlbum =
+    typeof navigator !== 'undefined' &&
+    typeof navigator.share === 'function' &&
+    typeof navigator.canShare === 'function'
 
   return (
     <div
@@ -570,6 +749,15 @@ export default function App() {
     >
       {/* 导入失败才提示，导入中不再打扰（点击漫画进入时静默解压） */}
       {importError && <div className="toast toast-error">{importError}</div>}
+      {screenshotNotice && (
+        <div
+          className={`toast ${
+            screenshotNotice.tone === 'error' ? 'toast-error' : 'toast-success'
+          }`}
+        >
+          {screenshotNotice.text}
+        </div>
+      )}
 
       {/* ===== 基础层：书架 ===== */}
       <div className={`nav-layer ${readerIn || settingsIn ? 'nav-layer-back' : ''}`}>
@@ -580,9 +768,10 @@ export default function App() {
           hasPages={false}
           pageIndex={0}
           totalPages={0}
-          selectionActive={false}
+          action={readerAction}
+          selectionMode={null}
           phase={'idle'}
-          onTranslate={handleTranslate}
+          onStartAction={handleStartAction}
           onPrev={prev}
           onNext={next}
           onJumpTo={setPageIndex}
@@ -595,7 +784,7 @@ export default function App() {
           src={undefined}
           pageIndex={0}
           resetToken={0}
-          selectionActive={false}
+          selectionMode={null}
           phase={'idle'}
           result={null}
           error={null}
@@ -606,6 +795,7 @@ export default function App() {
           onContinue={handleContinue}
           onDelete={handleDelete}
           onCrop={handleCrop}
+          onScreenshot={handleScreenshotCrop}
           onDismiss={handleDismiss}
           onErrorDismiss={handleErrorDismiss}
           onRetranslateFull={handleRetranslateFull}
@@ -641,9 +831,10 @@ export default function App() {
             hasPages={pages.length > 0}
             pageIndex={pageIndex}
             totalPages={pages.length}
-            selectionActive={selectionActive}
+            action={readerAction}
+            selectionMode={selectionMode}
             phase={phase}
-            onTranslate={handleTranslate}
+            onStartAction={handleStartAction}
             onPrev={prev}
             onNext={next}
             onJumpTo={setPageIndex}
@@ -656,7 +847,7 @@ export default function App() {
             src={current}
             pageIndex={pageIndex}
             resetToken={readerNonce}
-            selectionActive={selectionActive}
+            selectionMode={selectionMode}
             phase={phase}
             result={result}
             error={error}
@@ -667,6 +858,7 @@ export default function App() {
             onContinue={handleContinue}
             onDelete={handleDelete}
             onCrop={handleCrop}
+            onScreenshot={handleScreenshotCrop}
             onDismiss={handleDismiss}
             onErrorDismiss={handleErrorDismiss}
             onRetranslateFull={handleRetranslateFull}
@@ -714,6 +906,7 @@ export default function App() {
           appSettings={appSettings}
           onSave={handleSaveSettings}
           onAppSettingsSave={handleSaveAppSettings}
+          onReaderActionChange={handleReaderActionChange}
           onClose={() => setSettingsOpen(false)}
         />
       )}
@@ -729,8 +922,44 @@ export default function App() {
             appSettings={appSettings}
             onSave={handleSaveSettings}
             onAppSettingsSave={handleSaveAppSettings}
+            onReaderActionChange={handleReaderActionChange}
             onBack={closeSettings}
           />
+        </div>
+      )}
+
+      {/* 截图预览：iOS 保存到相册；PC 复制失败时右键复制 / 重试（不下载） */}
+      {shotPreview && (
+        <div className="shot-preview" onClick={closeShotPreview}>
+          <div className="shot-preview-card" onClick={(e) => e.stopPropagation()}>
+            <div className="shot-preview-head">
+              <span className="shot-preview-title">截图预览</span>
+              <button className="close-btn" onClick={closeShotPreview}>
+                关闭
+              </button>
+            </div>
+            <img src={shotPreview.url} alt="截图预览" />
+            <div className="shot-preview-hint">
+              {shotPreview.mode === 'album'
+                ? canSaveToAlbum
+                  ? '点击「保存到相册」，在分享面板选择「存储图像」；也可以长按图片保存'
+                  : '当前页面不是 HTTPS，请长按图片选择「存储图像」保存到相册'
+                : '自动复制失败，可右键图片选择「复制图片」，或点下方重试'}
+            </div>
+            {(shotPreview.mode === 'copy' || canSaveToAlbum) && (
+              <div className="shot-preview-actions">
+                {shotPreview.mode === 'album' ? (
+                  <button className="btn primary" onClick={savePreviewToAlbum}>
+                    保存到相册
+                  </button>
+                ) : (
+                  <button className="btn primary" onClick={retryScreenshotCopy}>
+                    重试复制
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

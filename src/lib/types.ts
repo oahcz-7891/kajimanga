@@ -36,17 +36,31 @@ export type ReadMode = 'translate' | 'learn'
 /** 识图 / 翻译两步流程的进行状态 */
 export type TransPhase = 'idle' | 'recognizing' | 'translating'
 
+/** 阅读页顶栏主按钮的功能：识图翻译 / 截图 */
+export type ReaderAction = 'translate' | 'screenshot'
+
+/** 当前框选模式：null 表示未进入框选 */
+export type SelectionMode = ReaderAction | null
+
+export const READER_ACTION_LABELS: Record<ReaderAction, string> = {
+  translate: '识图（翻译）',
+  screenshot: '截图',
+}
+
 /** 全局应用设置（不区分服务商） */
 export interface AppSettings {
   doubleTapZoom: boolean
   doubleTapRatio: number
   mode: ReadMode
+  /** 阅读页顶栏主按钮功能 */
+  readerAction: ReaderAction
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
   doubleTapZoom: true,
   doubleTapRatio: 2,
   mode: 'translate',
+  readerAction: 'translate',
 }
 
 export const DOUBLE_TAP_RATIOS = [1.5, 2, 2.5, 3] as const

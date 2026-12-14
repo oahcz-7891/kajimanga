@@ -12,6 +12,7 @@ Kajimanga is a browser-based manga translation reader. Import comics into an off
 - IndexedDB 离线书架，保存漫画与阅读进度，随时继续阅读 — IndexedDB bookshelf keeps comics and reading progress for resuming anytime
 - 左右热区翻页、推页式翻页动画、双击缩放、双指捏合缩放、拖动平移（手势实时跟手） — Left/right tap zones for page turning, slide page-turn animation, double-tap / pinch zoom, drag to pan (gestures follow your fingers in real time)
 - 框选任意区域，OCR 识别日文并翻译为简体中文 — Select any region, OCR Japanese and translate into simplified Chinese
+- 框选截图：PC 复制到剪贴板，iOS 存入相册；顶栏按钮可在设置里切换识图 / 截图 — Region screenshot: copy to clipboard on desktop, save to Photos on iOS; the toolbar button is configurable in settings
 - 学习模式：额外返回语法说明与单词 / 短语释义 — Learn mode with grammar notes and word/phrase explanations
 - 移动端适配，iOS 风格页面切换、可添加到主屏幕 — Mobile-friendly with iOS-style page transitions, add-to-home-screen support
 
@@ -51,7 +52,7 @@ Drag archives / PDFs into the window or click "Import" to pick files. Page cover
 | 点击顶栏 / 底部导航按钮 Toolbar / bottom nav buttons | 翻页 Turn page |
 | 双击页面中央 Double-tap the center | 放大 / 还原 Zoom in / reset (ratio configurable) |
 | 放大后拖动 Drag while zoomed | 平移 Pan |
-| 点击「识图」Tap "OCR" | 进入框选模式 Enter selection mode and drag a region |
+| 点击顶栏主按钮 Tap the primary toolbar button | 按设置进入识图翻译或截图框选 Enter OCR or screenshot selection (configurable) |
 | 双指捏合 / 张开 Two-finger pinch | 以两指中心为锚点连续缩放 Zoom continuously around the pinch center |
 
 翻页动画为推页式滑动；缩放状态只对当前页有效，翻页后自动恢复。
@@ -82,12 +83,31 @@ Supported providers (OpenAI-compatible): DeepSeek, Qwen (DashScope), Kimi (Moons
 
 Two modes: "Translate" returns the Japanese text and Chinese translation; "Learn" additionally returns grammar notes and word/phrase explanations.
 
+### 截图 Screenshot
+
+在设置里把「顶栏主按钮」切到「截图」后，顶栏按钮变为「截图」；点击进入框选，拖出区域并松手即可截图（支持缩放状态下框选，输出原分辨率区域）。
+
+Set "Primary toolbar button" to "Screenshot" in settings; tap it, drag a region and release. Selection works while zoomed and is exported at the original resolution.
+
+| 平台 Platform | 松手后 After releasing | 兜底 Fallback |
+|---|---|---|
+| PC（Windows / macOS / Linux） | PNG 写入剪贴板，顶部提示「截图已复制」 | 失败时显示预览：右键复制 / 重试，不下载 |
+| iOS / iPadOS | 调起系统分享面板，点「存储图像」保存到相册 | 分享失败时预览层可点「保存到相册」重试；分享不可用（HTTP）时长按图片「存储图像」保存到相册 |
+| Android | 同 PC，写入剪贴板 | 复制失败只提示，不下载 |
+
+> iOS 的分享面板与剪贴板 API 都要求 **HTTPS 或 localhost**。用手机通过 `http://192.168.x.x` 访问时不会弹出分享面板，会改为显示截图预览，长按图片即可保存到相册。本地 HTTPS 可用 mkcert、Cloudflare Tunnel / ngrok，或自签证书。
+
+「顶栏主按钮」修改后立即生效，不需要等保存。
+
+Screenshot files are named `kajimanga-p{page}-{timestamp}`. Screenshots never leave the browser and are not uploaded anywhere.
+
 ### 设置 Settings
 
 | 设置项 Setting | 默认值 Default | 说明 Description |
 |--------|--------|------|
 | 双击缩放 Double-tap zoom | 开启 On | 双击页面切换放大 / 还原 Toggle zoom with double-tap |
 | 缩放倍率 Zoom ratio | 2x | 双击放大的倍率 Double-tap zoom level |
+| 顶栏主按钮 Primary toolbar button | 识图（翻译）OCR | 阅读页顶栏按钮的功能：识图翻译 / 截图（修改后立即生效） Reader toolbar action: OCR or screenshot (applies immediately) |
 | 翻译模式 Mode | 翻译 Translate | 翻译模式 / 学习模式 Translate / Learn |
 
 设置保存在浏览器本地存储中。Settings persist in browser local storage.
@@ -119,7 +139,8 @@ src/
 │   ├── readingCache.ts        # IndexedDB 书架缓存 Bookshelf cache
 │   ├── translationCache.ts    # 识别 / 翻译两级缓存 + BK-tree 索引 OCR & translation cache, BK-tree index
 │   ├── visionApi.ts           # 视觉模型翻译请求 Vision model API calls
-│   ├── crop.ts                # 选区裁剪（原分辨率，不压缩）Selection cropping (original resolution, lossless)
+│   ├── crop.ts                # 选区裁剪（OCR 原分辨率 / 截图）Selection cropping (OCR / screenshot)
+│   ├── screenshot.ts          # 截图保存：剪贴板 / iOS 相册 / 下载 Screenshot output: clipboard / iOS Photos / download
 │   ├── cover.ts               # 封面缩略图 Cover thumbnails
 │   └── types.ts               # 共享类型 Shared types
 ├── styles.css                 # 全局样式 Global styles
@@ -131,6 +152,7 @@ src/
 
 - 所有数据保存在本地浏览器：漫画文件、书架、阅读进度均不出本机 — All data (comics, bookshelf, progress) stays in your browser
 - 只有框选出的那一小块图片会发送到你配置的服务商 API 用于识别日文，翻译步骤只发送纯文本（识别出的原文），页面整体不会上传 — Only the small cropped region is sent to your provider for OCR; the translation step sends text only. The full page is never uploaded
+- 截图只在本地生成，写入剪贴板 / 保存到相册 / 下载文件，不会上传 — Screenshots are generated locally and are never uploaded
 - API Key 仅存储在浏览器 localStorage — API keys are stored only in browser localStorage
 
 ## 开发脚本 Scripts

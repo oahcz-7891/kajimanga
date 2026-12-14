@@ -447,12 +447,19 @@ button {
   top: 12px;
   left: 50%;
   transform: translateX(-50%);
+  /* 舞台是 line-height: 0（为图片），提示是文字必须显式行高，否则换行后两行会叠在一起 */
+  line-height: 1.4;
+  /* 绝对定位 + left: 50% 的可用宽度只有舞台一半，用 max-content 避免提前换行 */
+  width: max-content;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
   padding: 10px 22px;
   font-size: 15px;
   color: #fff;
   background: #000;
   border-radius: 8px;
   white-space: nowrap;
+  text-align: center;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
 }
 
@@ -1319,6 +1326,71 @@ button {
   border-color: rgba(207, 34, 46, 0.3);
 }
 
+.toast-success {
+  color: #1a7f37;
+  background: #dafbe1;
+  border-color: rgba(26, 127, 55, 0.3);
+}
+
+/* iOS 截图预览：分享不可用时长按保存到相册 */
+.shot-preview {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(15, 15, 15, 0.62);
+}
+
+.shot-preview-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(92vw, 680px);
+  max-height: 92vh;
+  padding: 12px;
+  background: var(--bg);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+}
+
+.shot-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.shot-preview-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.shot-preview-card img {
+  display: block;
+  max-width: 100%;
+  max-height: 68vh;
+  margin: 0 auto;
+  object-fit: contain;
+  border-radius: 8px;
+  -webkit-touch-callout: default;
+  user-select: auto;
+  -webkit-user-select: auto;
+}
+
+.shot-preview-hint {
+  font-size: 13px;
+  color: var(--fg-muted);
+  text-align: center;
+}
+
+.shot-preview-actions {
+  display: flex;
+  justify-content: center;
+}
+
 .modal-foot {
   display: flex;
   justify-content: flex-end;
@@ -1501,6 +1573,7 @@ button {
   }
 
   .selection-hint {
+    /* 窄屏才允许换行（已显式 line-height，换行不会重叠） */
     white-space: normal;
     max-width: calc(100vw - 24px);
     text-align: center;

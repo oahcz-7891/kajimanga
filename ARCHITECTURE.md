@@ -109,7 +109,7 @@ sequenceDiagram
 |---|---|---|---|
 | `configs` | `loadConfigs()` | `kajimanga.config.v2` | 4 服务商 × (baseUrl/apiKey/model/thinking)，与默认值合并并校验 `thinking` |
 | `provider` | `loadProvider()` | `kajimanga.provider.v1` | 当前服务商，默认 `qwen` |
-| `appSettings` | `loadAppSettings()` | `kajimanga.app.v1` | 双击缩放 / 倍率 / 模式，与默认值合并 |
+| `appSettings` | `loadAppSettings()` | `kajimanga.app.v1` | 双击缩放 / 倍率 / 模式 / 顶栏主按钮，与默认值合并 |
 
 书架记录结构（`src/lib/readingCache.ts`）：
 
@@ -154,8 +154,8 @@ flowchart LR
 |---|---|---|---|
 | 入口 | `src/main.tsx` | 挂载根组件 | — |
 | 状态中枢 | `src/App.tsx` | 全局状态、导入/续读/删除、两步翻译编排、设置持久化 | `handleImport`、`handleContinue`、`doTranslate`、`openReader` |
-| 阅读器 | `src/components/MangaViewer.tsx` | 书架/阅读双职责、翻页动画、手势缩放、框选、坐标变换 | `crop→onCrop`、`toImageRect`、`toViewportRect` |
-| 工具栏 | `src/components/Toolbar.tsx` | 返回/翻页/页码/识图/设置入口，phase 态按钮 | — |
+| 阅读器 | `src/components/MangaViewer.tsx` | 书架/阅读双职责、翻页动画、手势缩放、框选、坐标变换 | `crop→onCrop`、`onScreenshot`、`toImageRect`、`toViewportRect` |
+| 工具栏 | `src/components/Toolbar.tsx` | 返回/翻页/页码/主按钮（识图或截图）/设置入口，phase 态按钮 | — |
 | 译文卡 | `src/components/TranslationCard.tsx` | 展示原文/译文/学习解析/token，复制、重识图、重翻译 | — |
 | 页码跳转 | `src/components/PageJump.tsx` | 点击数字变输入框，回车提交 | — |
 | 设置表单 | `src/components/SettingsForm.tsx` | 桌面弹窗/移动页共用的设置表单（draft 机制） | `testConnection`、`clearTranslationCache` |
@@ -165,7 +165,8 @@ flowchart LR
 | 书架存储 | `src/lib/readingCache.ts` | IndexedDB 书架增删改查 | `loadShelf`、`saveComic`、`saveOrder`、`deleteComic` |
 | 翻译缓存 | `src/lib/translationCache.ts` | 两级 OCR 缓存 + 文本缓存 + BK-tree | `get/setCachedOCRExact`、`get/setCachedSimilarOCR`、`buildPageKey` |
 | AI 请求层 | `src/lib/visionApi.ts` | 服务商预设、Prompt、公共 `chatCompletion` | `ocrImage`、`translateText`、`testConnection` |
-| 裁剪 | `src/lib/crop.ts` | 选区 → 原分辨率 JPEG dataURL（24px 网格对齐） | `cropImageToDataUrl` |
+| 裁剪 | `src/lib/crop.ts` | 选区 → 原分辨率 JPEG（OCR，24px 网格对齐）/ canvas（截图） | `cropImageToDataUrl`、`cropImageToCanvas` |
+| 截图输出 | `src/lib/screenshot.ts` | PC 剪贴板 / iOS 分享相册 / 下载兜底 | `copyCanvasToClipboard`、`shareCanvasToAlbum`、`downloadCanvas` |
 | 封面 | `src/lib/cover.ts` | 首页缩略图 | `generateCover` |
 | 类型 | `src/lib/types.ts` | 共享类型与常量 | — |
 | 构建 | `scripts/generate-icon.mjs` | 生成 PWA 图标（构建时执行） | — |
@@ -219,7 +220,7 @@ openReader: setPages + setReaderNonce(resetToken) + 双 rAF → setReaderIn(true
 stateDiagram-v2
     direction LR
     [*] --> Idle
-    Idle --> Selecting: 识图按钮（selectionActive）
+    Idle --> Selecting: 顶栏主按钮（selectionMode）
     Selecting --> Idle: 取消 / 选区完成
 
     Idle --> Zoomed: 双击（300ms 双击检测）
@@ -246,6 +247,25 @@ toImageRect(stage坐标)   → 布局坐标（裁剪用，缩放状态下所见�
 toViewportRect(布局坐标)  → 视口坐标（结果卡对准选区的视觉位置）
 ```
 
+### 6.5 截图
+
+顶栏只有一个主按钮，功能由设置 `appSettings.readerAction` 决定：`translate` → 识图翻译，`screenshot` → 框选截图。
+
+```text
+点击主按钮 → setSelectionMode(readerAction) → 渲染 selection-layer
+拖拽松手 → toImageRect(选区) → cropImageToCanvas（原分辨率，不做 24px 网格对齐）
+        → App.handleScreenshotCrop：
+            PC   → clipboard.write([ClipboardItem PNG]) → 失败显示预览（右键复制 / 重试），不下载
+            iOS  → 同步生成 JPEG File → navigator.share → 「存储图像」进相册
+                   → 分享失败：预览层「保存到相册」按钮重新调分享（新用户手势）
+                   → 分享不可用（HTTP）：预览层提示长按图片「存储图像」保存
+```
+
+- `readerAction` 设置修改后立即写入 App 状态并持久化，不等设置页保存。
+- 剪贴板 / 分享 API 都要求安全上下文（HTTPS 或 localhost）。
+- `ClipboardItem` 与 `navigator.share` 必须在 `pointerup` 的同一任务内调用，避免异步等待丢失用户激活。
+- 截图不参与 OCR 缓存、不发起任何 API 请求；翻页 / 返回 / 取消会清空框选模式。
+
 ## 7. Two-Step Translation Pipeline
 
 ```mermaid
@@ -258,8 +278,8 @@ sequenceDiagram
     participant AI as visionApi
     participant API as OpenAI 兼容 API
 
-    TB->>A: 识图（handleTranslate）
-    A->>MV: selectionActive = true → 渲染 selection-layer
+    TB->>A: 主按钮（handleStartAction）
+    A->>MV: selectionMode = 'translate' → 渲染 selection-layer
     MV->>MV: onPointerUp：选区 ≥8×8 → cropImageToDataUrl<br/>+ blockHashFromImage(整页) → buildPageKey
     MV->>A: onCrop(dataUrl, rect, pageKey)
     A->>A: doTranslate：校验 apiKey/model + AbortController
@@ -335,6 +355,15 @@ flowchart LR
 | Kimi | off / on | 不传（默认不思考） |
 | 自定义 | off / low / medium / high | 不传 |
 
+**应用设置**（`kajimanga.app.v1`）：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `doubleTapZoom` | `true` | 双击缩放开关 |
+| `doubleTapRatio` | `2` | 双击放大倍率 |
+| `mode` | `translate` | 翻译 / 学习模式 |
+| `readerAction` | `translate` | 顶栏主按钮功能：识图翻译 / 截图 |
+
 ## 10. Error Handling & UI States
 
 **翻译状态机**（`phase: TransPhase`）：
@@ -356,6 +385,7 @@ stateDiagram-v2
 | 未填 API 配置 | 同上 | `doTranslate` 前置校验，不发请求 |
 | 请求超时 / HTTP 错误 | 同上 | 30s 超时「请求超时」；`!res.ok` → 自动去掉 `json_object` 重试一次 |
 | 进行中 | `translating-card` | 「识别中…/翻译中… + 取消」按钮 |
+| 截图复制 / 分享失败 | `toast-success` / `toast-error` / 截图预览 | PC 首次失败后自动用 Blob 重试；仍失败显示预览（右键复制 / 重试），不下载。iOS 分享失败显示预览并可点「保存到相册」重试；HTTP 下提示长按保存 |
 
 **AI 响应容错**：`extractJson` 剥代码块 + 提取 `{...}` 子串；`fieldToString` 把任意 JSON 值（对象/数组/字符串）安全转可读文本；历史坏缓存（`[object Object]`）检测后强制重翻。
 
@@ -364,6 +394,7 @@ stateDiagram-v2
 | 术语 | 含义 |
 |---|---|
 | `phase` / `TransPhase` | 两步翻译流程状态：`idle / recognizing / translating` |
+| `readerAction` / `SelectionMode` | 顶栏主按钮功能（`translate` / `screenshot`）与当前框选模式（含 `null`） |
 | `pageKey` | OCR 精确层缓存键：整页 blockhash + 归一化选区坐标 |
 | `blockhash` | 128-bit 感知哈希（blockhash.io 算法），用于图片相似匹配 |
 | `BK-tree` | Hamming 距离最近邻检索树，模糊层缓存索引 |

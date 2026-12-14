@@ -6,9 +6,11 @@ import {
   DOUBLE_TAP_LABELS,
   DOUBLE_TAP_RATIOS,
   MODE_LABELS,
+  READER_ACTION_LABELS,
   type AppSettings,
   type ConfigMap,
   type ProviderKey,
+  type ReaderAction,
   type ReadMode,
   type ThinkingStrength,
 } from '../lib/types'
@@ -19,6 +21,8 @@ interface Props {
   appSettings: AppSettings
   onSave: (c: ConfigMap, provider: ProviderKey) => void
   onAppSettingsSave: (s: AppSettings) => void
+  /** 顶栏主按钮修改后立即生效（不等保存） */
+  onReaderActionChange: (action: ReaderAction) => void
   onClose: () => void
   hideFoot?: boolean
 }
@@ -34,6 +38,7 @@ const SettingsForm = forwardRef<SettingsFormHandle, Props>(function SettingsForm
     appSettings,
     onSave,
     onAppSettingsSave,
+    onReaderActionChange,
     onClose,
     hideFoot = false,
   },
@@ -248,6 +253,28 @@ const SettingsForm = forwardRef<SettingsFormHandle, Props>(function SettingsForm
             </option>
           ))}
         </select>
+      </div>
+
+      <div className="field">
+        <label className="label">顶栏主按钮</label>
+        <select
+          className="input select"
+          value={appDraft.readerAction}
+          onChange={(e) => {
+            const action = e.target.value as ReaderAction
+            setAppDraft((s) => ({ ...s, readerAction: action }))
+            onReaderActionChange(action)
+          }}
+        >
+          {(Object.keys(READER_ACTION_LABELS) as ReaderAction[]).map((a) => (
+            <option key={a} value={a}>
+              {READER_ACTION_LABELS[a]}
+            </option>
+          ))}
+        </select>
+        <div className="hint">
+          阅读页顶栏按钮的功能：识图翻译，或框选截图（PC 复制 / iOS 存相册）。修改后立即生效。
+        </div>
       </div>
 
       <div className="field">

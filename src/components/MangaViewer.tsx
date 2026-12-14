@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import { BookIcon } from '@primer/octicons-react'
-import { cropImageToDataUrl } from '../lib/crop'
+import { cropImageToCanvas, cropImageToDataUrl } from '../lib/crop'
 import { blockHashFromImage, buildPageKey } from '../lib/translationCache'
 import type { CachedComic } from '../lib/readingCache'
-import type { DisplayRect, LocalTranslateResult, TransPhase } from '../lib/types'
+import type { DisplayRect, LocalTranslateResult, SelectionMode, TransPhase } from '../lib/types'
+import { screenshotSelectionHint } from '../lib/screenshot'
 import TranslationCard from './TranslationCard'
 
 /** 手势阈值与手感参数 */
@@ -24,7 +25,7 @@ interface MangaViewerProps {
   pageIndex: number
   /** 每次打开新漫画/拖入新图片时递增，触发缩放等临时状态重置 */
   resetToken: number
-  selectionActive: boolean
+  selectionMode: SelectionMode
   phase: TransPhase
   result: LocalTranslateResult | null
   error: string | null
@@ -35,6 +36,8 @@ interface MangaViewerProps {
   onContinue: (comic: CachedComic) => void
   onDelete: (id: string) => void
   onCrop: (dataUrl: string, rect: DisplayRect, pageKey?: string) => void
+  /** 截图框选完成：把原分辨率 canvas 交给上层复制 / 分享 / 下载 */
+  onScreenshot: (canvas: HTMLCanvasElement) => void
   onDismiss: () => void
   onErrorDismiss: () => void
   /** 译文卡片“重新识图并翻译”：重新识别（重发图）+ 重新翻译，跳过缓存 */
@@ -54,7 +57,7 @@ export default function MangaViewer({
   src,
   pageIndex,
   resetToken,
-  selectionActive,
+  selectionMode,
   phase,
   result,
   error,
@@ -65,6 +68,7 @@ export default function MangaViewer({
   onContinue,
   onDelete,
   onCrop,
+  onScreenshot,
   onDismiss,
   onErrorDismiss,
   onRetranslateFull,
@@ -76,6 +80,7 @@ export default function MangaViewer({
   hasPrev,
   hasNext,
 }: MangaViewerProps) {
+  const selectionActive = selectionMode !== null
   const [box, setBox] = useState<DisplayRect | null>(null)
   const [zoom, setZoom] = useState<{ scale: number; tx: number; ty: number }>({
     scale: 1,
@@ -318,6 +323,14 @@ export default function MangaViewer({
     setZoomTween(false)
   }, [src])
 
+  // 退出框选（取消 / 翻页 / 完成）时清掉残留选框
+  useEffect(() => {
+    if (!selectionMode) {
+      startRef.current = null
+      setBox(null)
+    }
+  }, [selectionMode])
+
   if (!src) {
     return (
       <div className="empty bookshelf">
@@ -473,6 +486,13 @@ export default function MangaViewer({
     if (s && box && box.width >= 8 && box.height >= 8 && imgRef.current) {
       const img = imgRef.current
       const rect = toImageRect(box)
+      if (selectionMode === 'screenshot') {
+        // 截图：按原分辨率裁剪成 canvas，交给上层复制 / 保存相册
+        const canvas = cropImageToCanvas(img, rect)
+        if (canvas) onScreenshot(canvas)
+        setBox(null)
+        return
+      }
       const dataUrl = cropImageToDataUrl(img, rect)
       if (dataUrl) {
         // 精确层匹配键：整页 hash + 归一化 rect；失败则退回模糊层（pageKey 缺省）
@@ -1017,7 +1037,11 @@ export default function MangaViewer({
             onPointerCancel={onPointerUp}
             onContextMenu={(e) => e.preventDefault()}
           >
-            {!box && <div className="selection-hint">选择翻译区域</div>}
+            {!box && (
+              <div className="selection-hint">
+                {selectionMode === 'screenshot' ? screenshotSelectionHint() : '选择翻译区域'}
+              </div>
+            )}
             {box && (
               <div
                 className="selection-box"
