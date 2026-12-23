@@ -198,13 +198,19 @@ button {
 
 /* 页码跳转 */
 .page-jump-current {
+  display: inline-block;
   cursor: pointer;
   border-radius: 4px;
-  transition: background 0.12s ease;
+  transition: background 0.12s ease, transform 0.12s ease, opacity 0.12s ease;
 }
 
 .page-jump-current:hover {
   background: var(--bg-subtle);
+}
+
+.page-jump-current:active {
+  transform: scale(0.96);
+  opacity: 0.7;
 }
 
 .page-jump-input {
@@ -237,6 +243,91 @@ button {
   z-index: 5;
 }
 
+/* ---------- 阅读进度条 ---------- */
+/* 文档流内独立一行（flex 子项）：桌面在阅读层底部，移动端通过 margin-bottom 抬到 nav-bottom 上方 */
+.reading-progress {
+  flex-shrink: 0;
+  padding: 10px 16px;
+  background: var(--bg);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.reading-progress:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: 4px;
+}
+
+.reading-progress-track {
+  position: relative;
+  /* 额外左右留白：拖动气泡在 0% / 100% 时也不会超出视口 */
+  margin-inline: 32px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border);
+  transition: height 0.15s var(--ease-soft);
+}
+
+.reading-progress-active .reading-progress-track {
+  height: 6px;
+}
+
+.reading-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--fg);
+}
+
+/* 仅非拖动状态启用宽度过渡；拖动中零延迟跟手 */
+.reading-progress:not(.reading-progress-active) .reading-progress-fill {
+  transition: width 0.15s ease;
+}
+
+.reading-progress-handle {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--fg);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.reading-progress:hover .reading-progress-handle,
+.reading-progress:focus-visible .reading-progress-handle,
+.reading-progress-active .reading-progress-handle {
+  opacity: 1;
+}
+
+.reading-progress-bubble {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #fff;
+  background: #000;
+  border-radius: 6px;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reading-progress-track,
+  .reading-progress-fill,
+  .reading-progress-handle {
+    transition: none;
+  }
+}
+
 /* ---------- 按钮 ---------- */
 .btn {
   display: inline-flex;
@@ -263,6 +354,11 @@ button {
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.btn:not(:disabled):active {
+  transform: scale(0.96);
+  opacity: 0.85;
 }
 
 .btn.primary {
@@ -307,6 +403,7 @@ button {
   border: 1px solid transparent;
   border-radius: var(--radius);
   cursor: pointer;
+  transition: 0.12s ease;
 }
 
 .icon-btn:hover {
@@ -318,6 +415,11 @@ button {
 .icon-btn:disabled {
   opacity: 0.4;
   cursor: not-allowed;
+}
+
+.icon-btn:not(:disabled):active {
+  transform: scale(0.96);
+  opacity: 0.75;
 }
 
 /* 全局隐藏（不再显示） */
@@ -360,8 +462,8 @@ button {
   display: block;
   max-width: calc(100vw - 32px);
   max-width: calc(100dvw - 32px);
-  max-height: calc(100vh - 96px);
-  max-height: calc(100dvh - 96px);
+  max-height: calc(100vh - 120px);
+  max-height: calc(100dvh - 120px);
   user-select: none;
   -webkit-user-select: none;
   -webkit-user-drag: none;
@@ -404,8 +506,8 @@ button {
   display: block;
   max-width: calc(100vw - 32px);
   max-width: calc(100dvw - 32px);
-  max-height: calc(100vh - 96px);
-  max-height: calc(100dvh - 96px);
+  max-height: calc(100vh - 120px);
+  max-height: calc(100dvh - 120px);
   user-select: none;
   -webkit-user-drag: none;
   -webkit-touch-callout: none;
@@ -867,6 +969,11 @@ button {
   background: #1f2328;
 }
 
+.close-btn:not(:disabled):active {
+  transform: scale(0.96);
+  opacity: 0.85;
+}
+
 .trans-error {
   position: fixed;
   left: 50%;
@@ -1047,12 +1154,17 @@ button {
   border: 1px solid var(--border);
   color: var(--fg-muted);
   cursor: pointer;
-  transition: transform 0.12s ease, box-shadow 0.12s ease;
+  transition: transform 0.12s ease, box-shadow 0.12s ease, opacity 0.12s ease;
 }
 
 .book-cover:hover {
   transform: translateY(-2px);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+}
+
+.book-cover:active {
+  transform: translateY(0) scale(0.96);
+  opacity: 0.9;
 }
 
 .book-cover img {
@@ -1299,6 +1411,11 @@ button {
   transform: translateY(-50%);
 }
 
+/* 绝对定位用 transform 居中：按压时保留 translateY，避免按钮向上跳 */
+.icon-btn.key-toggle:not(:disabled):active {
+  transform: translateY(-50%) scale(0.96);
+}
+
 .preset-row {
   display: flex;
   flex-wrap: wrap;
@@ -1318,6 +1435,36 @@ button {
   border: 1px solid var(--border);
   box-shadow: var(--shadow);
   color: var(--fg);
+  animation: toast-in 0.25s var(--ease-soft);
+}
+
+/* 入场：从上方 12px 落下并淡入；transform 始终保留 translateX(-50%) 维持水平居中 */
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
+/* 退场：向上滑出并淡出；transform 始终保留 translateX(-50%) 维持水平居中 */
+.toast-leaving {
+  animation: toast-out 0.22s var(--ease-soft) forwards;
+  pointer-events: none;
+}
+
+@keyframes toast-out {
+  from {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-12px);
+  }
 }
 
 .toast-error {
@@ -1330,6 +1477,22 @@ button {
   color: #1a7f37;
   background: #dafbe1;
   border-color: rgba(26, 127, 55, 0.3);
+}
+
+/* 减少动态效果：关闭按压过渡与 toast 入场/退场动画 */
+@media (prefers-reduced-motion: reduce) {
+  .toast,
+  .toast-leaving {
+    animation: none;
+  }
+
+  .btn,
+  .icon-btn,
+  .book-cover,
+  .close-btn,
+  .page-jump-current {
+    transition: none;
+  }
 }
 
 /* iOS 截图预览：分享不可用时长按保存到相册 */
@@ -1452,6 +1615,11 @@ button {
   right: 12px;
 }
 
+/* 同样保留 translateY(-50%) 垂直居中，按压只叠加缩放 */
+.settings-page-head .btn:not(:disabled):active {
+  transform: translateY(-50%) scale(0.96);
+}
+
 .settings-page-title {
   font-size: 15px;
   font-weight: 600;
@@ -1541,16 +1709,23 @@ button {
     line-height: 1;
   }
 
+  /* 移动端：进度条放在固定底部翻页栏上方，margin 精确让出 nav-bottom 高度（6+40+4+1+safe） */
+  .reading-progress {
+    margin-bottom: calc(51px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--border);
+  }
+
+  /* 底部空间已由进度条 + nav-bottom 占用，viewer 不再额外预留 padding-bottom */
   .viewer {
-    padding: 6px 6px calc(52px + env(safe-area-inset-bottom, 0px));
+    padding: 6px;
   }
 
   .stage img,
   .stage .turn-old-img {
     max-width: calc(100vw - 12px);
     max-width: calc(100dvw - 12px);
-    max-height: calc(100vh - 122px - env(safe-area-inset-bottom, 0px));
-    max-height: calc(100dvh - 122px - env(safe-area-inset-bottom, 0px));
+    max-height: calc(100vh - 154px - env(safe-area-inset-bottom, 0px));
+    max-height: calc(100dvh - 154px - env(safe-area-inset-bottom, 0px));
   }
 
 

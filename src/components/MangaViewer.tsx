@@ -17,10 +17,24 @@ const SWIPE_MAX_PX = 160 // 宽屏下距离阈值上限（px），避免桌面�
 const SWIPE_VELOCITY = 0.35 // 快速轻扫速度阈值（px/ms）
 const EDGE_TURN_PX = 60 // 缩放态越界翻页最小越界量（屏幕 px）
 const OVERDRAG_DAMP = 0.3 // 越界平移阻尼系数（0~1，越小越“硬”）
+const ZOOM_INERTIA_DAMP = 0.996 // 缩放态平移惯性：每 ms 速度衰减系数（v *= pow(..., dt)，τ≈250ms，16.7ms≈0.935）
+const ZOOM_INERTIA_EDGE_DAMP = 0.985 // 缩放态惯性越界轴额外衰减（每 ms，τ≈67ms，橡皮筋内快速停住）
+const ZOOM_INERTIA_STOP_V = 0.02 // 缩放态惯性停止速度阈值（屏幕 px/ms）
+const ZOOM_INERTIA_IDLE_MS = 150 // 松手前仍有移动的时间窗口（ms），超过视为已停住不启动惯性
+const ZOOM_INERTIA_MAX_DT = 50 // 惯性单帧最大 dt（ms），防止掉帧 / 切后台回来后瞬移
+const ZOOM_MIN_SCALE = 1 // 合法缩放区下限（1x，捏合 1:1 跟手）
+const ZOOM_MAX_SCALE = 4 // 合法缩放区上限（4x，捏合 1:1 跟手）
+const PINCH_RUBBER_DAMP = 0.3 // 捏合越界阻尼系数：超出 [1,4] 的部分按此比例跟随（橡皮筋手感）
+const PINCH_ABS_MIN_SCALE = 0.5 // 捏合绝对缩放下限（阻尼后的硬下限，防极端）
+const PINCH_ABS_MAX_SCALE = 6 // 捏合绝对缩放上限（阻尼后的硬上限，防极端）
+const PINCH_SNAP_RESET_SCALE = 1.15 // 捏合松手吸附阈值：scale ≤ 此值（含轻微放大 / 缩小）回弹到 1x
 const TURN_SAFETY_MS = 2000 // 翻页安全兜底：WAAPI finished 未触发时按 turn id 清理
 
 interface MangaViewerProps {
   src?: string
+  /** 相邻页 URL（未缩放拖拽跟手的预览页；越界为 undefined） */
+  prevSrc?: string
+  nextSrc?: string
   /** 当前页码（用于判断翻页方向） */
   pageIndex: number
   /** 每次打开新漫画/拖入新图片时递增，触发缩放等临时状态重置 */
@@ -55,6 +69,8 @@ interface MangaViewerProps {
 
 export default function MangaViewer({
   src,
+  prevSrc,
+  nextSrc,
   pageIndex,
   resetToken,
   selectionMode,
@@ -93,6 +109,9 @@ export default function MangaViewer({
   const [zoomTween, setZoomTween] = useState(false)
   // 越界回弹过渡开关（缩放态松手复位到边界，150ms 轻过渡）
   const [zoomBounce, setZoomBounce] = useState(false)
+  // 缩放动画启动首帧标记：手势期间 applyZoomLive 直接改过 DOM，
+  // 若动画目标值恰与上次 React 渲染相同，React 会跳过 style 写入，需在布局阶段强制写入以触发过渡
+  const zoomAnimKickRef = useRef(false)
   // 翻页动画：turn 记录本轮 id、旧页与方向（1=下一页从右滑入，-1=上一页从左滑入）
   // 每轮用 WAAPI 显式播放，finished 按 id 清理——连续点击打断上一轮也不会漏动画
   // 旧页同时冻结当时的缩放状态：翻页后 src 变化会重置 zoom，旧页动画不会中途跳回 1x
@@ -101,6 +120,9 @@ export default function MangaViewer({
     from: string
     dir: -1 | 1
     zoom: { scale: number; tx: number; ty: number }
+    /** 拖拽跟手提交翻页时的起始位置（缺省按屏外/0 处理） */
+    fromOffset?: number
+    oldOffset?: number
   } | null>(null)
   const [lastPage, setLastPage] = useState<{ src: string | null; idx: number; token: number }>({
     src: null,
@@ -111,6 +133,25 @@ export default function MangaViewer({
   const turnTimerRef = useRef<number | undefined>(undefined)
   const oldWrapRef = useRef<HTMLDivElement>(null)
   const newWrapRef = useRef<HTMLDivElement>(null)
+  // 拖拽跟手预览页（仅激活 / 结束时 setState；拖动中只写 DOM）
+  const [dragPreview, setDragPreview] = useState<{ src: string; dir: -1 | 1 } | null>(null)
+  const previewWrapRef = useRef<HTMLDivElement>(null)
+  // 拖拽跟手会话：方向、屏宽、当前视觉偏移、是否带预览页
+  const dragTurnRef = useRef<{
+    dir: -1 | 1
+    width: number
+    offset: number
+    preview: boolean
+  } | null>(null)
+  // 拖拽提交翻页时暂存起始偏移，供 src 变化后的 turn 动画读取（StrictMode 双渲染不清理）
+  const pendingTurnOffsetRef = useRef<{
+    dir: -1 | 1
+    fromOffset: number
+    oldOffset: number
+  } | null>(null)
+  // 回弹动画批次：取消 / 新拖拽打断时让旧 finished 回调失效
+  const dragBounceSeqRef = useRef(0)
+  const dragBounceAnimsRef = useRef<Animation[]>([])
 
   // src 可能为 undefined（书架层），统一归一化为 null，避免比较产生死循环
   const currentSrc = src ?? null
@@ -121,17 +162,26 @@ export default function MangaViewer({
     // 打开新漫画/新图片：不播翻页动画，直接重置记录
     setLastPage({ src: currentSrc, idx: pageIndex, token: resetToken })
     setTurn(null)
+    pendingTurnOffsetRef.current = null
     window.clearTimeout(turnTimerRef.current)
   } else if (currentSrc !== lastPage.src) {
     const prev = lastPage
     setLastPage({ src: currentSrc, idx: pageIndex, token: resetToken })
     if (prev.src && currentSrc) {
       const id = ++turnSeqRef.current
+      const dir: -1 | 1 = pageIndex > prev.idx ? 1 : -1
+      // 拖拽跟手提交时带上的起始偏移；普通翻页（热区/工具栏/跳页）缺省
+      const pending = pendingTurnOffsetRef.current
+      const offsets =
+        pending && pending.dir === dir
+          ? { fromOffset: pending.fromOffset, oldOffset: pending.oldOffset }
+          : null
       setTurn({
         id,
         from: prev.src,
-        dir: pageIndex > prev.idx ? 1 : -1,
+        dir,
         zoom: { ...zoomRef.current },
+        ...(offsets ?? {}),
       })
       // 安全兜底：正常由 WAAPI finished 清理，这里只防止极端情况下 turn 滞留
       window.clearTimeout(turnTimerRef.current)
@@ -150,7 +200,11 @@ export default function MangaViewer({
     if (!turn) return
     const newWrap = newWrapRef.current
     if (!newWrap) return
-    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    // 清理拖拽跟手残留（预览浮层 / 内联 transform / 回弹动画 / 待用偏移）
+    resetDragFollow()
+    // 翻页开始：停止缩放态惯性（旧页缩放已冻结在 turn.zoom）
+    cancelZoomInertia(false)
+    if (prefersReducedMotion()) {
       setTurn((current) => (current?.id === turn.id ? null : current))
       return
     }
@@ -161,16 +215,20 @@ export default function MangaViewer({
     const easing =
       cs.getPropertyValue('--ease-soft').trim() || 'cubic-bezier(0.33, 0, 0.2, 1)'
     const offset = turn.dir > 0 ? stageW : -stageW
+    // 拖拽跟手提交：从当前拖动位置接着补完动画，避免从屏外重播跳变
+    const newStart = turn.fromOffset ?? offset
+    const oldStart = turn.oldOffset ?? 0
+    const oldEnd = oldStart - offset
     const anims: Animation[] = [
       newWrap.animate(
-        [{ transform: `translateX(${offset}px)` }, { transform: 'translateX(0px)' }],
+        [{ transform: `translateX(${newStart}px)` }, { transform: 'translateX(0px)' }],
         { duration, easing, fill: 'both' },
       ),
     ]
     if (oldWrapRef.current) {
       anims.push(
         oldWrapRef.current.animate(
-          [{ transform: 'translateX(0px)' }, { transform: `translateX(${-offset}px)` }],
+          [{ transform: `translateX(${oldStart}px)` }, { transform: `translateX(${oldEnd}px)` }],
           { duration, easing, fill: 'both' },
         ),
       )
@@ -191,6 +249,17 @@ export default function MangaViewer({
 
   useEffect(() => {
     return () => window.clearTimeout(turnTimerRef.current)
+  }, [])
+
+  // 组件卸载：停止缩放态惯性 rAF（不触发 setState）
+  useEffect(() => {
+    return () => {
+      const inertia = zoomInertiaRef.current
+      if (inertia) {
+        cancelAnimationFrame(inertia.raf)
+        zoomInertiaRef.current = null
+      }
+    }
   }, [])
 
   // -------- 报错卡片：入场动画 + 5s 自动关闭（带退场动画） --------
@@ -245,7 +314,28 @@ export default function MangaViewer({
   const stageRef = useRef<HTMLDivElement>(null)
   const stageInnerRef = useRef<HTMLDivElement>(null)
   const startRef = useRef<{ x: number; y: number } | null>(null)
-  const panRef = useRef<{ startX: number; startY: number; tx: number; ty: number } | null>(null)
+  // 缩放态单指平移：起点、起始 tx/ty + 速度采样（屏幕 px/ms，EMA 平滑与时间戳）
+  const panRef = useRef<{
+    startX: number
+    startY: number
+    tx: number
+    ty: number
+    lastX: number
+    lastY: number
+    lastT: number
+    vx: number
+    vy: number
+  } | null>(null)
+  // 缩放态松手惯性 rAF 状态（rawTx/rawTy 为未阻尼坐标，渲染时再过 dampAxis）
+  const zoomInertiaRef = useRef<{
+    raf: number
+    scale: number
+    vx: number
+    vy: number
+    rawTx: number
+    rawTy: number
+    lastT: number
+  } | null>(null)
   const tapRef = useRef<{ t: number; x: number; y: number } | null>(null)
   // 多点触摸会话标记：本次手势会话出现过 ≥2 根手指时置位，
   // 用于拦截多点会话中热区的 click（捏合 / 多指触摸绝不再误翻页）
@@ -294,8 +384,17 @@ export default function MangaViewer({
   // 每次重渲染后用 zoomRef 的实时值回写 transform：手势中途若因 phase / 卡片等
   // 状态变化触发重渲染，React 的旧 zoom state 不会把图片弹回旧位置
   useLayoutEffect(() => {
-    if (zoomTween || zoomBounce) return
+    const kick = zoomAnimKickRef.current
+    zoomAnimKickRef.current = false
     const img = imgRef.current
+    if (zoomTween || zoomBounce) {
+      // 动画启动首帧：强制写入目标 transform，确保从实时手势值触发 CSS transition
+      if (kick && img) {
+        const z = turn ? { scale: 1, tx: 0, ty: 0 } : zoomRef.current
+        img.style.transform = `scale(${z.scale}) translate(${z.tx}px, ${z.ty}px)`
+      }
+      return
+    }
     if (!img) return
     // 手势中实时值优先；翻页瞬间新页固定 1x（旧页缩放已冻结在 turn.zoom）
     const z = turn ? { scale: 1, tx: 0, ty: 0 } : zoomRef.current
@@ -304,6 +403,7 @@ export default function MangaViewer({
 
   // 打开新漫画 / 双击设置变更 → 完全重置缩放（进入选区不重置，保留当前缩放进行翻译）
   useEffect(() => {
+    cancelZoomInertia(false)
     zoomRef.current = { scale: 1, tx: 0, ty: 0 }
     setBox(null)
     setZoom({ scale: 1, tx: 0, ty: 0 })
@@ -314,17 +414,22 @@ export default function MangaViewer({
     edgeSettleRef.current = null
     pointersRef.current.clear()
     pinchRef.current = null
+    resetDragFollow()
   }, [resetToken, doubleTapZoom])
 
   // 翻页：缩放只对当前页有效，切页后恢复原大小
   useEffect(() => {
+    cancelZoomInertia(false)
     zoomRef.current = { scale: 1, tx: 0, ty: 0 }
     setZoom({ scale: 1, tx: 0, ty: 0 })
     setZoomTween(false)
+    resetDragFollow()
   }, [src])
 
   // 退出框选（取消 / 翻页 / 完成）时清掉残留选框
   useEffect(() => {
+    // 进入框选打断惯性并同步状态；退出框选无需再同步
+    cancelZoomInertia(!!selectionMode)
     if (!selectionMode) {
       startRef.current = null
       setBox(null)
@@ -550,8 +655,232 @@ export default function MangaViewer({
     return 'turn'
   }
 
+  function prefersReducedMotion(): boolean {
+    return (
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    )
+  }
+
+  /** 取消进行中的缩放态惯性：sync=true 时把 zoomRef 当前值同步回 React（避免跳变） */
+  function cancelZoomInertia(sync: boolean) {
+    const inertia = zoomInertiaRef.current
+    if (!inertia) return
+    zoomInertiaRef.current = null
+    cancelAnimationFrame(inertia.raf)
+    if (sync) {
+      const z = zoomRef.current
+      setZoom((prev) =>
+        prev.scale === z.scale && prev.tx === z.tx && prev.ty === z.ty ? prev : { ...z },
+      )
+    }
+  }
+
+  /** 惯性自然停止：越界则复用 settlePanBounce 回弹，否则一次性把 live 值同步回 React */
+  function finishZoomInertia() {
+    zoomInertiaRef.current = null
+    const z = zoomRef.current
+    const { maxX, maxY } = panBounds(z.scale)
+    if (z.tx !== clampAxis(z.tx, maxX) || z.ty !== clampAxis(z.ty, maxY)) {
+      settlePanBounce(z.scale, z.tx, z.ty)
+      return
+    }
+    setZoom({ ...z })
+  }
+
+  /** 启动缩放态松手惯性 rAF：屏幕速度换算为 translate 坐标（除以 S），越界轴快速衰减 + 阻尼 */
+  function startZoomInertia(
+    scale: number,
+    tx: number,
+    ty: number,
+    vx: number,
+    vy: number,
+  ): 'inertia' {
+    cancelZoomInertia(false)
+    const { maxX, maxY } = panBounds(scale)
+    // 由阻尼后的当前 tx 反推未阻尼 raw 坐标（与 dampAxis 互逆），保证接力不跳变
+    const rawFromDamped = (v: number, limit: number) => {
+      const c = clampAxis(v, limit)
+      return c + (v - c) / OVERDRAG_DAMP
+    }
+    const state = {
+      raf: 0,
+      scale,
+      vx,
+      vy,
+      rawTx: rawFromDamped(tx, maxX),
+      rawTy: rawFromDamped(ty, maxY),
+      lastT: 0,
+    }
+    zoomInertiaRef.current = state
+    const step = (now: number) => {
+      if (zoomInertiaRef.current !== state) return
+      const dt = state.lastT ? Math.min(now - state.lastT, ZOOM_INERTIA_MAX_DT) : 16.7
+      state.lastT = now
+      if (dt > 0) {
+        state.rawTx += (state.vx * dt) / state.scale
+        state.rawTy += (state.vy * dt) / state.scale
+        const { maxX: bx, maxY: by } = panBounds(state.scale)
+        // 越界轴：速度按更陡的曲线快速衰减，位置走 dampAxis 橡皮筋；合法区 1:1
+        const edgeX = Math.abs(state.rawTx) > bx
+        const edgeY = Math.abs(state.rawTy) > by
+        state.vx *= Math.pow(edgeX ? ZOOM_INERTIA_EDGE_DAMP : ZOOM_INERTIA_DAMP, dt)
+        state.vy *= Math.pow(edgeY ? ZOOM_INERTIA_EDGE_DAMP : ZOOM_INERTIA_DAMP, dt)
+        applyZoomLive({
+          ...zoomRef.current,
+          scale: state.scale,
+          tx: dampAxis(state.rawTx, bx),
+          ty: dampAxis(state.rawTy, by),
+        })
+      }
+      if (Math.hypot(state.vx, state.vy) < ZOOM_INERTIA_STOP_V) {
+        finishZoomInertia()
+        return
+      }
+      state.raf = requestAnimationFrame(step)
+    }
+    state.raf = requestAnimationFrame(step)
+    return 'inertia'
+  }
+
+  /** 取消进行中的回弹动画，并让旧的 finished 回调失效 */
+  function cancelDragBounceAnims() {
+    dragBounceSeqRef.current += 1
+    for (const a of dragBounceAnimsRef.current) {
+      try {
+        a.cancel()
+      } catch {
+        /* ignore */
+      }
+    }
+    dragBounceAnimsRef.current = []
+  }
+
+  /** 清理拖拽跟手的临时状态与内联 transform（重置 / 切页 / 翻页动画开始时调用） */
+  function resetDragFollow() {
+    dragTurnRef.current = null
+    pendingTurnOffsetRef.current = null
+    cancelDragBounceAnims()
+    if (newWrapRef.current) newWrapRef.current.style.transform = ''
+    if (previewWrapRef.current) previewWrapRef.current.style.transform = ''
+    setDragPreview(null)
+  }
+
+  /** 拖拽未命中翻页 / 首末页 / 系统打断：当前页与预览页 WAAPI 回弹到原位 */
+  function settleDragBounce(
+    offset: number,
+    dir: -1 | 1,
+    width: number,
+    hasPreview: boolean,
+  ): 'settled' {
+    const newWrap = newWrapRef.current
+    const previewWrap = previewWrapRef.current
+    cancelDragBounceAnims()
+    const finish = () => {
+      if (newWrap) newWrap.style.transform = ''
+      // 预览页先落回屏外终点再卸载，避免清空 transform 瞬间闪回中央
+      if (previewWrap) previewWrap.style.transform = `translateX(${dir * width}px)`
+      setDragPreview(null)
+    }
+    if (prefersReducedMotion()) {
+      finish()
+      return 'settled'
+    }
+    const cs = getComputedStyle(document.documentElement)
+    const easing = cs.getPropertyValue('--ease-soft').trim() || 'cubic-bezier(0.33, 0, 0.2, 1)'
+    const duration = 220
+    const anims: Animation[] = []
+    if (newWrap && typeof newWrap.animate === 'function') {
+      anims.push(
+        newWrap.animate(
+          [{ transform: `translateX(${offset}px)` }, { transform: 'translateX(0px)' }],
+          { duration, easing, fill: 'both' },
+        ),
+      )
+    }
+    if (hasPreview && previewWrap && typeof previewWrap.animate === 'function') {
+      anims.push(
+        previewWrap.animate(
+          [
+            { transform: `translateX(${offset + dir * width}px)` },
+            { transform: `translateX(${dir * width}px)` },
+          ],
+          { duration, easing, fill: 'both' },
+        ),
+      )
+    }
+    if (anims.length === 0) {
+      finish()
+      return 'settled'
+    }
+    const token = dragBounceSeqRef.current
+    dragBounceAnimsRef.current = anims
+    Promise.all(anims.map((a) => a.finished))
+      .then(() => {
+        if (dragBounceSeqRef.current !== token) return
+        // 先把内联样式落到动画终点，再取消 WAAPI，避免取消瞬间闪回起点
+        if (newWrap) newWrap.style.transform = ''
+        if (previewWrap) previewWrap.style.transform = `translateX(${dir * width}px)`
+        for (const a of anims) {
+          try {
+            a.cancel()
+          } catch {
+            /* ignore */
+          }
+        }
+        dragBounceAnimsRef.current = []
+        setDragPreview(null)
+      })
+      .catch(() => {
+        /* 被新拖拽 / 翻页动画取消时忽略 */
+      })
+    return 'settled'
+  }
+
+  /** 拖拽跟手松手结算：命中阈值则带起始偏移翻页，否则回弹 */
+  function settleDragGesture(
+    e: ReactPointerEvent<HTMLDivElement>,
+    ptr: { sx: number; sy: number },
+    drag: { dir: -1 | 1; width: number; offset: number; preview: boolean },
+  ): 'turn' | 'settled' | 'none' {
+    pendingTurnOffsetRef.current = null
+    const dx = e.clientX - ptr.sx
+    const sw = swipeRef.current
+    const width = drag.width || sw?.width || stageRef.current?.clientWidth || window.innerWidth
+    const vx = sw && e.timeStamp - sw.lastT < 150 ? sw.vx : 0
+    const commitPx = Math.min(
+      Math.max(width * SWIPE_COMMIT_RATIO, SWIPE_MIN_PX),
+      SWIPE_MAX_PX,
+    )
+    const far = Math.abs(dx) >= commitPx
+    const flick = Math.abs(vx) >= SWIPE_VELOCITY && Math.abs(dx) >= SWIPE_MIN_PX
+    const dir = drag.dir
+    // 回拉越过起点后方向已反转：不再按初始预览方向翻页，改为回弹
+    const sameDirection = (dir === 1 && dx < 0) || (dir === -1 && dx > 0)
+    const hasTarget = dir === 1 ? hasNext : hasPrev
+    const offset = drag.offset
+    if (hasTarget && sameDirection && (far || flick)) {
+      pendingTurnOffsetRef.current = {
+        dir,
+        fromOffset: offset + dir * width,
+        oldOffset: offset,
+      }
+      if (dir === 1) return commitTurn(onNext)
+      return commitTurn(onPrev)
+    }
+    if (!hasTarget && offset !== 0) haptic(6)
+    if (offset !== 0 || drag.preview) {
+      return settleDragBounce(offset, dir, width, drag.preview)
+    }
+    if (newWrapRef.current) newWrapRef.current.style.transform = ''
+    setDragPreview(null)
+    return 'settled'
+  }
+
   /** 双击以点击点为锚点缩放；已放大则回到原始大小 */
   function toggleZoom(clientX: number, clientY: number) {
+    cancelZoomInertia(false)
     setZoomTween(true)
     const current = zoomRef.current
     if (current.scale > 1) {
@@ -580,6 +909,8 @@ export default function MangaViewer({
 
   function onStagePointerDown(e: ReactPointerEvent<HTMLDivElement>) {
     if (selectionActive) return
+    // 新指针按下：立即打断缩放态惯性并同步当前实时缩放
+    cancelZoomInertia(true)
     const target = e.target as HTMLElement
     // 浮层 UI（译文卡/翻译中卡/报错卡）：直接放行给按钮触发 click，不进入手势逻辑。
     // 热区例外：热区手指也参与多点 / 滑动跟踪，仅单指轻点保留点击翻页
@@ -588,6 +919,13 @@ export default function MangaViewer({
     multiTouchRef.current = false
     hotzoneDragRef.current = false
     edgeSettleRef.current = null
+    // 拖拽跟手中途出现新指针（多点打断）：回弹复位，不翻页
+    const activeDrag = dragTurnRef.current
+    if (activeDrag) {
+      dragTurnRef.current = null
+      pendingTurnOffsetRef.current = null
+      settleDragBounce(activeDrag.offset, activeDrag.dir, activeDrag.width, activeDrag.preview)
+    }
     if (pointersRef.current.size >= 1) multiTouchRef.current = true
     const onHotzone = !!target.closest?.('.hotzone')
     // 记录活动指针（含按下点与热区标记）
@@ -661,6 +999,11 @@ export default function MangaViewer({
         startY: e.clientY,
         tx: zoomRef.current.tx,
         ty: zoomRef.current.ty,
+        lastX: e.clientX,
+        lastY: e.clientY,
+        lastT: e.timeStamp,
+        vx: 0,
+        vy: 0,
       }
     }
   }
@@ -704,6 +1047,11 @@ export default function MangaViewer({
               startY: p.sy,
               tx: zoomRef.current.tx,
               ty: zoomRef.current.ty,
+              lastX: e.clientX,
+              lastY: e.clientY,
+              lastT: e.timeStamp,
+              vx: 0,
+              vy: 0,
             }
           }
         }
@@ -717,6 +1065,54 @@ export default function MangaViewer({
       })
     }
 
+    // 未缩放横向拖拽跟手：当前页随手指平移，相邻页作为预览从另一侧同向推入
+    if (
+      sw &&
+      sw.locked === 'x' &&
+      zoomRef.current.scale === 1 &&
+      !multiTouchRef.current &&
+      !selectionActive &&
+      pointersRef.current.size <= 1 &&
+      !turn
+    ) {
+      if (!dragTurnRef.current && !prefersReducedMotion()) {
+        const dx = e.clientX - sw.sx
+        if (dx !== 0) {
+          const dir: -1 | 1 = dx < 0 ? 1 : -1
+          const width = sw.width || stageRef.current?.clientWidth || window.innerWidth
+          const canTurn = dir === 1 ? hasNext : hasPrev
+          const previewSrc = dir === 1 ? nextSrc : prevSrc
+          pendingTurnOffsetRef.current = null
+          // 打断上一轮未结束的回弹，避免 WAAPI 覆盖新的内联 transform
+          cancelDragBounceAnims()
+          dragTurnRef.current = {
+            dir,
+            width,
+            offset: 0,
+            preview: canTurn && !!previewSrc,
+          }
+          // 激活拖拽即视为滑动会话：热区遗留 click 不再触发翻页
+          hotzoneDragRef.current = true
+          setDragPreview(canTurn && previewSrc ? { src: previewSrc, dir } : null)
+        }
+      }
+      const drag = dragTurnRef.current
+      if (drag) {
+        const dx = e.clientX - sw.sx
+        const canTurn = drag.dir === 1 ? hasNext : hasPrev
+        // 首末页无相邻页：按越界阻尼拖动（橡皮筋），无预览
+        const offset = canTurn ? dx : dx * OVERDRAG_DAMP
+        drag.offset = offset
+        const newWrap = newWrapRef.current
+        if (newWrap) newWrap.style.transform = `translateX(${offset}px)`
+        const preview = previewWrapRef.current
+        if (preview) {
+          preview.style.transform = `translateX(${offset + drag.dir * drag.width}px)`
+        }
+        return
+      }
+    }
+
     // 双指捏合：以两指中心为锚点缩放（图片跟手）
     const pinch = pinchRef.current
     if (pinch) {
@@ -726,7 +1122,15 @@ export default function MangaViewer({
         const cx = (pts[0].x + pts[1].x) / 2
         const cy = (pts[0].y + pts[1].y) / 2
         if (dist > 0) {
-          const scale = Math.min(4, Math.max(1, pinch.scale * (dist / pinch.dist)))
+          // 合法区 [1,4] 1:1 跟手；越界部分按阻尼映射成橡皮筋，再做绝对上下限保护
+          const raw = pinch.scale * (dist / pinch.dist)
+          let scale = raw
+          if (raw < ZOOM_MIN_SCALE) {
+            scale = ZOOM_MIN_SCALE - (ZOOM_MIN_SCALE - raw) * PINCH_RUBBER_DAMP
+          } else if (raw > ZOOM_MAX_SCALE) {
+            scale = ZOOM_MAX_SCALE + (raw - ZOOM_MAX_SCALE) * PINCH_RUBBER_DAMP
+          }
+          scale = Math.min(PINCH_ABS_MAX_SCALE, Math.max(PINCH_ABS_MIN_SCALE, scale))
           const stage = stageRef.current
           const inner = stageInnerRef.current
           const img = imgRef.current
@@ -762,6 +1166,17 @@ export default function MangaViewer({
     // 注意：transform 为 scale(S) translate(tx,ty)，translate 在缩放后的坐标系，
     // 实际视觉位移 = S*tx，所以手指位移要除以 S 才能 1:1 跟手（不除会放大 S 倍，滑得飞快）
     const S = zoomRef.current.scale
+    // 速度采样（屏幕 px/ms，EMA 平滑，与未缩放滑动翻页一致）：供松手惯性使用
+    const dt = e.timeStamp - p.lastT
+    if (dt > 0) {
+      const instX = (e.clientX - p.lastX) / dt
+      const instY = (e.clientY - p.lastY) / dt
+      p.vx = p.vx * 0.7 + instX * 0.3
+      p.vy = p.vy * 0.7 + instY * 0.3
+      p.lastX = e.clientX
+      p.lastY = e.clientY
+      p.lastT = e.timeStamp
+    }
     const rawTx = p.tx + (e.clientX - p.startX) / S
     const rawTy = p.ty + (e.clientY - p.startY) / S
     const tx = dampAxis(rawTx, maxX)
@@ -805,16 +1220,32 @@ export default function MangaViewer({
   /**
    * 松手结算：
    * - 多点会话（捏合 / 多指）= 不结算任何翻页
-   * - 缩放态：水平越界 ≥ EDGE_TURN_PX（屏幕 px）→ 翻页；未达阈值 → 回弹到边界
+   * - 缩放态：水平越界 ≥ EDGE_TURN_PX（屏幕 px）→ 翻页（优先于惯性）；
+   *   否则有速度且松手前仍在移动 → 启动惯性；其余 → 回弹到边界
    * - 未缩放：距离或速度达到阈值且横向主导 → 翻页；首末页 → 边界回弹
    * 返回值：'turn'=已翻页（新页缩放由 src 变化 effect 重置）；
-   *        'settled'=已回弹（settle 内已 setZoom，勿再同步）；'none'=无操作
+   *        'settled'=已回弹（settle 内已 setZoom，勿再同步）；
+   *        'inertia'=已启动惯性 rAF（结束 / 打断时自行同步）；'none'=无操作
    */
   function settleGesture(
     e: ReactPointerEvent<HTMLDivElement>,
     ptr: { sx: number; sy: number } | undefined,
-  ): 'turn' | 'settled' | 'none' {
-    if (!ptr) return 'none'
+  ): 'turn' | 'settled' | 'inertia' | 'none' {
+    if (!ptr) {
+      const drag = dragTurnRef.current
+      if (drag) {
+        dragTurnRef.current = null
+        pendingTurnOffsetRef.current = null
+        return settleDragBounce(drag.offset, drag.dir, drag.width, drag.preview)
+      }
+      return 'none'
+    }
+    // 拖拽跟手会话：按拖动位移 / 速度结算翻页或回弹（优先于常规判定）
+    const drag = dragTurnRef.current
+    if (drag) {
+      dragTurnRef.current = null
+      return settleDragGesture(e, ptr, drag)
+    }
     // 多点会话：不结算滑动 / 越界（捏合已处理，热区 click 也已被拦截）
     if (multiTouchRef.current) return 'none'
     const { scale, tx, ty } = zoomRef.current
@@ -830,7 +1261,17 @@ export default function MangaViewer({
         if (!hasPrev) return settlePanBounce(scale, tx, ty)
         return commitTurn(onPrev)
       }
-      // 轻微越界 / 垂直越界：回弹到边界
+      // 越界翻页已在上方优先处理；未达翻页阈值时尝试启动惯性
+      const pan = panRef.current
+      if (
+        pan &&
+        !prefersReducedMotion() &&
+        e.timeStamp - pan.lastT < ZOOM_INERTIA_IDLE_MS &&
+        Math.hypot(pan.vx, pan.vy) >= ZOOM_INERTIA_STOP_V
+      ) {
+        return startZoomInertia(scale, tx, ty, pan.vx, pan.vy)
+      }
+      // 轻微越界 / 垂直越界 / 无惯性：回弹到边界
       return settlePanBounce(scale, tx, ty)
     }
     // 未缩放：距离 + 速度判定（左滑=下一页 / 右滑=上一页）
@@ -872,8 +1313,52 @@ export default function MangaViewer({
     const ntx = clampAxis(tx, maxX)
     const nty = clampAxis(ty, maxY)
     if (ntx === tx && nty === ty) return 'none'
+    zoomAnimKickRef.current = true
     setZoomBounce(true)
     const next = { scale, tx: ntx, ty: nty }
+    zoomRef.current = next
+    setZoom(next)
+    return 'settled'
+  }
+
+  /**
+   * 捏合结束松手吸附：
+   * - scale ≤ PINCH_SNAP_RESET_SCALE（含 <1 与轻微放大）→ 平滑回 1x，tx/ty 归零（zoomTween）
+   * - scale > ZOOM_MAX_SCALE → 回弹到 4x，tx/ty clamp 到 panBounds(4)（zoomBounce）
+   * - 合法放大区 (1.15, 4] → 保留当前缩放不动
+   * animate=false（系统打断）或 prefers-reduced-motion：直接落到目标值，不播动画
+   */
+  function settlePinchEnd(animate = true): 'settled' | 'none' {
+    const { scale, tx, ty } = zoomRef.current
+    let next: { scale: number; tx: number; ty: number }
+    let mode: 'tween' | 'bounce'
+    if (scale <= PINCH_SNAP_RESET_SCALE) {
+      if (scale === 1 && tx === 0 && ty === 0) return 'none'
+      next = { scale: 1, tx: 0, ty: 0 }
+      mode = 'tween'
+    } else if (scale > ZOOM_MAX_SCALE) {
+      const { maxX, maxY } = panBounds(ZOOM_MAX_SCALE)
+      next = {
+        scale: ZOOM_MAX_SCALE,
+        tx: clampAxis(tx, maxX),
+        ty: clampAxis(ty, maxY),
+      }
+      mode = 'bounce'
+    } else {
+      return 'none'
+    }
+    if (!animate || prefersReducedMotion()) {
+      setZoomTween(false)
+      setZoomBounce(false)
+    } else if (mode === 'tween') {
+      zoomAnimKickRef.current = true
+      setZoomBounce(false)
+      setZoomTween(true)
+    } else {
+      zoomAnimKickRef.current = true
+      setZoomTween(false)
+      setZoomBounce(true)
+    }
     zoomRef.current = next
     setZoom(next)
     return 'settled'
@@ -890,10 +1375,13 @@ export default function MangaViewer({
       if (z.scale !== zoom.scale || z.tx !== zoom.tx || z.ty !== zoom.ty) setZoom({ ...z })
     }
     pointersRef.current.delete(e.pointerId)
-    // 少于两指 → 结束捏合
+    // 少于两指 → 结束捏合；本次捏合会话结束时做松手吸附（回 1x / 回弹到 4x）
+    const hadPinch = pinchRef.current !== null
     if (pointersRef.current.size < 2) pinchRef.current = null
     if (pointersRef.current.size === 0) swipeRef.current = null
+    if (hadPinch && pointersRef.current.size < 2) settlePinchEnd()
     // 还剩一指且处于放大状态：无缝转成单指平移
+    // （捏合已吸附回 1x 时 scale 不再 >1，不会再进入平移）
     if (pointersRef.current.size === 1 && zoomRef.current.scale > 1) {
       const [pt] = [...pointersRef.current.values()]
       panRef.current = {
@@ -901,6 +1389,11 @@ export default function MangaViewer({
         startY: pt.y,
         tx: zoomRef.current.tx,
         ty: zoomRef.current.ty,
+        lastX: pt.x,
+        lastY: pt.y,
+        lastT: e.timeStamp,
+        vx: 0,
+        vy: 0,
       }
     } else {
       panRef.current = null
@@ -909,11 +1402,20 @@ export default function MangaViewer({
 
   // 系统打断（来电 / 系统手势 / 切后台）：只清理会话，绝不结算翻页
   function onStagePointerCancel(e: ReactPointerEvent<HTMLDivElement>) {
+    const drag = dragTurnRef.current
+    if (drag) {
+      dragTurnRef.current = null
+      pendingTurnOffsetRef.current = null
+      settleDragBounce(drag.offset, drag.dir, drag.width, drag.preview)
+    }
     pointersRef.current.delete(e.pointerId)
     swipeRef.current = null
     edgeSettleRef.current = null
+    const hadPinch = pinchRef.current !== null
     if (pointersRef.current.size < 2) pinchRef.current = null
     if (pointersRef.current.size === 0) panRef.current = null
+    // 捏合被系统打断：不播动画，直接落到合法缩放区，避免停在半截橡皮筋
+    if (hadPinch && pointersRef.current.size < 2 && settlePinchEnd(false) === 'settled') return
     // 把实时缩放同步回 React，避免停在半截
     const z = zoomRef.current
     if (z.scale !== zoom.scale || z.tx !== zoom.tx || z.ty !== zoom.ty) setZoom({ ...z })
@@ -940,6 +1442,22 @@ export default function MangaViewer({
           }
         }}
       >
+        {/* 拖拽跟手：相邻页预览浮层（初始位置在屏外，拖动中直接写 transform；翻页 turn 开始后同一渲染内卸载） */}
+        {dragPreview && !turn && (
+          <div
+            ref={previewWrapRef}
+            key={`preview-${dragPreview.src}-${dragPreview.dir}`}
+            className="turn-old-wrap"
+            style={{
+              transform: `translateX(${
+                (dragTurnRef.current?.offset ?? 0) +
+                dragPreview.dir * (dragTurnRef.current?.width ?? 0)
+              }px)`,
+            }}
+          >
+            <img src={dragPreview.src} alt="" className="turn-old-img" draggable={false} />
+          </div>
+        )}
         {/* 翻页动画：旧页作为舞台级浮层（不随新页尺寸重排），由 WAAPI 同向滑出 */}
         {turn && (
           <div ref={oldWrapRef} key={`old-${turn.id}`} className="turn-old-wrap">

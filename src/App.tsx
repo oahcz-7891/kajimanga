@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { ChevronLeftIcon, ChevronRightIcon } from '@primer/octicons-react'
 import Toolbar from './components/Toolbar'
 import MangaViewer from './components/MangaViewer'
 import PageJump from './components/PageJump'
+import ReadingProgress from './components/ReadingProgress'
 import SettingsModal from './components/SettingsModal'
 import SettingsPage from './components/SettingsPage'
 import { PROVIDERS, PROVIDER_THINKING, createDefaultConfigs, ocrImage, translateText } from './lib/visionApi'
@@ -134,6 +136,37 @@ function loadConfigs(): ConfigMap {
   return createDefaultConfigs()
 }
 
+/** toast 退场动画时长，与 styles.css 的 toast-out 保持一致 */
+const TOAST_EXIT_MS = 220
+
+/** iOS 边缘右滑返回（interactive pop）手势参数 */
+const POP_EDGE_PX = 24
+const POP_START_PX = 12
+const POP_TAP_PX = 10
+const POP_COMPLETE_PROGRESS = 0.35
+const POP_COMPLETE_VELOCITY = 0.5
+
+type PopGesture = {
+  pointerId: number
+  startX: number
+  startY: number
+  lastX: number
+  lastY: number
+  lastT: number
+  vx: number
+  sampled: boolean
+  phase: 'candidate' | 'pop' | 'abandoned'
+}
+
+/** 系统开启「减少动态效果」时跳过退场动画，直接卸载 toast */
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  )
+}
+
 export default function App() {
   const [pages, setPages] = useState<string[]>([])
   const [pageIndex, setPageIndex] = useState(0)
@@ -143,6 +176,8 @@ export default function App() {
   const [phase, setPhase] = useState<'idle' | 'recognizing' | 'translating'>('idle')
   const [importing, setImporting] = useState(false)
   const [importError, setImportError] = useState<string | null>(null)
+  // toast 退场动画期间置 true，动画结束后再卸载
+  const [importErrorLeaving, setImportErrorLeaving] = useState(false)
   const [shelf, setShelf] = useState<CachedComic[]>([])
   const [currentId, setCurrentId] = useState<string | null>(null)
   const [result, setResult] = useState<LocalTranslateResult | null>(null)
@@ -152,6 +187,7 @@ export default function App() {
     text: string
     tone: 'success' | 'error'
   } | null>(null)
+  const [screenshotNoticeLeaving, setScreenshotNoticeLeaving] = useState(false)
   /** iOS 分享不可用 / PC 复制失败时的预览层 */
   const [shotPreview, setShotPreview] = useState<{
     url: string
@@ -176,23 +212,87 @@ export default function App() {
   const archiveInputRef = useRef<HTMLInputElement>(null)
   // 当前翻译请求的 AbortController，用于“取消翻译”
   const translateAbortRef = useRef<AbortController | null>(null)
-  // 截图结果提示定时器
+  // 相邻页预加载记录：按 pages 数组身份隔离，避免切书/关书后记录累积
+  const preloadedPagesRef = useRef<{ pages: string[]; urls: Set<string> }>({
+    pages: [],
+    urls: new Set(),
+  })
+  // 截图结果提示定时器 / 退场定时器
   const screenshotNoticeTimerRef = useRef<number | undefined>(undefined)
+  const screenshotNoticeExitTimerRef = useRef<number | undefined>(undefined)
+  // 导入错误当前文本镜像（同步写入，供退场逻辑判断是否真的有 toast 在显示）
+  const importErrorRef = useRef<string | null>(null)
+  const importErrorExitTimerRef = useRef<number | undefined>(undefined)
+  // iOS 边缘右滑返回（interactive pop）：三层 DOM 引用与手势状态
+  const shelfLayerRef = useRef<HTMLDivElement | null>(null)
+  const readerLayerRef = useRef<HTMLDivElement | null>(null)
+  const readerShadeRef = useRef<HTMLDivElement | null>(null)
+  const popGestureRef = useRef<PopGesture | null>(null)
+  // 被手势接管的 pointerdown 会阻止 MangaViewer 处理，但原生 click 仍可能派发，需吞掉一次/整次尾随 click
+  const suppressClickRef = useRef(false)
+
+  /** 显示 / 清除导入错误：清除时先播退场动画再卸载；新错误直接替换并取消退场 */
+  const showImportError = useCallback((message: string | null) => {
+    window.clearTimeout(importErrorExitTimerRef.current)
+    importErrorExitTimerRef.current = undefined
+    if (message == null) {
+      if (importErrorRef.current == null) {
+        setImportErrorLeaving(false)
+        return
+      }
+      if (prefersReducedMotion()) {
+        importErrorRef.current = null
+        setImportError(null)
+        setImportErrorLeaving(false)
+        return
+      }
+      setImportErrorLeaving(true)
+      importErrorExitTimerRef.current = window.setTimeout(() => {
+        importErrorExitTimerRef.current = undefined
+        importErrorRef.current = null
+        setImportError(null)
+        setImportErrorLeaving(false)
+      }, TOAST_EXIT_MS)
+      return
+    }
+    importErrorRef.current = message
+    setImportError(message)
+    setImportErrorLeaving(false)
+  }, [])
 
   const showScreenshotNotice = useCallback(
     (text: string, tone: 'success' | 'error' = 'success') => {
-      setScreenshotNotice({ text, tone })
+      // 新提示到来：取消旧的自动消失与退场定时器，避免误删新提示
       window.clearTimeout(screenshotNoticeTimerRef.current)
-      screenshotNoticeTimerRef.current = window.setTimeout(
-        () => setScreenshotNotice(null),
-        2200,
-      )
+      window.clearTimeout(screenshotNoticeExitTimerRef.current)
+      screenshotNoticeTimerRef.current = undefined
+      screenshotNoticeExitTimerRef.current = undefined
+      setScreenshotNoticeLeaving(false)
+      setScreenshotNotice({ text, tone })
+      screenshotNoticeTimerRef.current = window.setTimeout(() => {
+        screenshotNoticeTimerRef.current = undefined
+        if (prefersReducedMotion()) {
+          setScreenshotNotice(null)
+          setScreenshotNoticeLeaving(false)
+          return
+        }
+        setScreenshotNoticeLeaving(true)
+        screenshotNoticeExitTimerRef.current = window.setTimeout(() => {
+          screenshotNoticeExitTimerRef.current = undefined
+          setScreenshotNotice(null)
+          setScreenshotNoticeLeaving(false)
+        }, TOAST_EXIT_MS)
+      }, 2200)
     },
     [],
   )
 
   useEffect(() => {
-    return () => window.clearTimeout(screenshotNoticeTimerRef.current)
+    return () => {
+      window.clearTimeout(screenshotNoticeTimerRef.current)
+      window.clearTimeout(screenshotNoticeExitTimerRef.current)
+      window.clearTimeout(importErrorExitTimerRef.current)
+    }
   }, [])
 
   // 进度写库防抖：翻页只更新内存书架，停止翻页后再写 IndexedDB。
@@ -272,19 +372,19 @@ export default function App() {
       setShotPreview(null)
       lastShotCanvasRef.current = null
       lastShareImageRef.current = null
-      setImportError(null)
+      showImportError(null)
       setReaderNonce((n) => n + 1)
       setReaderMounted(true)
       requestAnimationFrame(() => {
         requestAnimationFrame(() => setReaderIn(true))
       })
     },
-    [flushProgress],
+    [flushProgress, showImportError],
   )
 
   const handleImport = useCallback(
     async (file: File) => {
-      setImportError(null)
+      showImportError(null)
       setImporting(true)
       try {
         const urls = await importManga(file)
@@ -308,12 +408,12 @@ export default function App() {
         void saveComic(comic).catch(() => {})
         openReader(urls, comic.id, 0)
       } catch (e) {
-        setImportError(e instanceof Error ? e.message : String(e))
+        showImportError(e instanceof Error ? e.message : String(e))
       } finally {
         setImporting(false)
       }
     },
-    [openReader],
+    [openReader, showImportError],
   )
 
   const handleDrop = useCallback(
@@ -439,6 +539,32 @@ export default function App() {
   const handleDismiss = useCallback(() => setResult(null), [])
   const handleErrorDismiss = useCallback(() => setError(null), [])
 
+  // 相邻页预加载：阅读层打开时预热当前页 ±1、±2，只读引用 blob URL，不创建/撤销
+  useEffect(() => {
+    const store = preloadedPagesRef.current
+    if (store.pages !== pages) {
+      store.pages = pages
+      store.urls.clear()
+    }
+    if (!readerIn || pages.length === 0) {
+      store.urls.clear()
+      return
+    }
+    // 优先 ±1 再 ±2，当前页已有 <img> 加载，跳过
+    for (const offset of [1, -1, 2, -2]) {
+      const idx = pageIndex + offset
+      if (idx < 0 || idx >= pages.length) continue
+      const src = pages[idx]
+      if (!src || store.urls.has(src)) continue
+      store.urls.add(src)
+      const img = new Image()
+      img.src = src
+      void img.decode().catch(() => {
+        /* 预热失败静默（blob 可能已 revoke） */
+      })
+    }
+  }, [pages, pageIndex, readerIn])
+
   // 翻页时只更新内存书架；进度写库防抖 800ms，避免连续翻页重写整包数据
   useEffect(() => {
     if (!currentId || !pages.length) return
@@ -473,7 +599,7 @@ export default function App() {
   const handleContinue = useCallback(
     async (comic: CachedComic) => {
       setImporting(true)
-      setImportError(null)
+      showImportError(null)
       try {
         const file = new File([comic.data], comic.name, { type: 'application/octet-stream' })
         const urls = await importManga(file)
@@ -484,12 +610,12 @@ export default function App() {
         void saveComic(updated).catch(() => {})
         openReader(urls, comic.id, idx)
       } catch (e) {
-        setImportError(e instanceof Error ? e.message : String(e))
+        showImportError(e instanceof Error ? e.message : String(e))
       } finally {
         setImporting(false)
       }
     },
-    [openReader],
+    [openReader, showImportError],
   )
 
   // 从书架删除一本
@@ -524,6 +650,68 @@ export default function App() {
     setSelectionMode(null)
     setPageIndex((i) => Math.min(pages.length - 1, i + 1))
   }, [pages.length])
+  // 进度条跳页：与 prev / next 一致，跳页同时退出框选模式
+  const handleProgressJump = useCallback((i: number) => {
+    setSelectionMode(null)
+    setPageIndex(i)
+  }, [])
+
+  // 键盘翻页：仅阅读层打开且无框选 / 设置弹窗 / 设置页时生效
+  useEffect(() => {
+    if (!readerIn || selectionMode || settingsOpen || settingsIn || settingsMounted) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return
+      const target = e.target instanceof HTMLElement ? e.target : null
+      if (target) {
+        const tag = target.tagName
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target.isContentEditable
+        ) {
+          return
+        }
+      }
+      const canPrev = pageIndex > 0
+      const canNext = pageIndex < pages.length - 1
+      switch (e.key) {
+        case 'ArrowRight':
+        case 'PageDown':
+          e.preventDefault()
+          if (canNext) next()
+          break
+        case 'ArrowLeft':
+        case 'PageUp':
+          e.preventDefault()
+          if (canPrev) prev()
+          break
+        case ' ':
+        case 'Spacebar':
+          e.preventDefault()
+          if (e.shiftKey) {
+            if (canPrev) prev()
+          } else if (canNext) {
+            next()
+          }
+          break
+        default:
+          break
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [
+    readerIn,
+    selectionMode,
+    settingsOpen,
+    settingsIn,
+    settingsMounted,
+    pageIndex,
+    pages.length,
+    prev,
+    next,
+  ])
 
   // 设置保存：同时同步配置表和当前供应商
   const handleSaveSettings = useCallback((map: ConfigMap, p: ProviderKey) => {
@@ -561,29 +749,307 @@ export default function App() {
   )
 
   // 阅读层收回动画结束后再卸载并清空，避免页面瞬间消失
+  const unmountReader = useCallback(() => {
+    for (const url of pages) {
+      try {
+        URL.revokeObjectURL(url)
+      } catch {
+        /* ignore */
+      }
+    }
+    setPages([])
+    setPageIndex(0)
+    setCurrentId(null)
+    setResult(null)
+    setError(null)
+    setPhase('idle')
+    setSelectionMode(null)
+    showImportError(null)
+    setReaderMounted(false)
+  }, [pages, showImportError])
+
   const handleReaderTransitionEnd = useCallback(
     (e: React.TransitionEvent<HTMLDivElement>) => {
       if (e.propertyName === 'transform' && !readerIn) {
-        for (const url of pages) {
-          try {
-            URL.revokeObjectURL(url)
-          } catch {
-            /* ignore */
-          }
-        }
-        setPages([])
-        setPageIndex(0)
-        setCurrentId(null)
-        setResult(null)
-        setError(null)
-        setPhase('idle')
-        setSelectionMode(null)
-        setImportError(null)
-        setReaderMounted(false)
+        unmountReader()
       }
     },
-    [readerIn, pages],
+    [readerIn, unmountReader],
   )
+
+  // ---------- iOS 边缘右滑返回（interactive pop） ----------
+  /** 恢复三层由样式表 / 类名控制的 transition（清掉跟手阶段的 inline transition:none） */
+  const restorePopTransitions = useCallback(() => {
+    const reader = readerLayerRef.current
+    const shelf = shelfLayerRef.current
+    const shade = readerShadeRef.current
+    if (reader) reader.style.transition = ''
+    if (shelf) shelf.style.transition = ''
+    if (shade) shade.style.transition = ''
+  }, [])
+
+  /** 清掉跟手阶段写入的 inline transform / opacity，让 CSS 类与样式表接管目标值 */
+  const clearPopValues = useCallback(() => {
+    const reader = readerLayerRef.current
+    const shelf = shelfLayerRef.current
+    const shade = readerShadeRef.current
+    if (reader) reader.style.transform = ''
+    if (shelf) shelf.style.transform = ''
+    if (shade) shade.style.opacity = ''
+  }, [])
+
+  /** 每帧跟手：直接写三层 DOM（禁 transition），阅读层跟手、书架回弹进场、遮罩渐隐 */
+  const applyPopFrame = useCallback((dx: number) => {
+    const reader = readerLayerRef.current
+    const shelf = shelfLayerRef.current
+    const shade = readerShadeRef.current
+    if (!reader || !shelf || !shade) return
+    const width = reader.clientWidth || window.innerWidth || 1
+    const progress = Math.max(0, Math.min(1, dx / width))
+    reader.style.transition = 'none'
+    shelf.style.transition = 'none'
+    shade.style.transition = 'none'
+    reader.style.transform = `translateX(${Math.max(0, Math.min(dx, width))}px)`
+    shelf.style.transform = `translateX(${(-28 + progress * 28).toFixed(3)}%)`
+    shade.style.opacity = String(1 - progress)
+  }, [])
+
+  /**
+   * 取消跟手：恢复 transition 并清掉内联值，让现有类（reader-layer-open / nav-layer-back / reader-shade-show）
+   * 通过 CSS transition 从当前视觉位置平滑回弹。reduced-motion 下直接复位无动画。
+   */
+  const resetPopStyles = useCallback(
+    (animated: boolean) => {
+      restorePopTransitions()
+      if (animated && !prefersReducedMotion()) {
+        // 先让 after-change 的过渡属性生效并强制一次样式计算，再改目标值，确保 transition 触发
+        if (readerLayerRef.current) void readerLayerRef.current.offsetWidth
+      }
+      clearPopValues()
+    },
+    [restorePopTransitions, clearPopValues],
+  )
+
+  /**
+   * 松手结算（已激活 pop）：
+   * - progress > 0.35 或右滑速度 > 0.5px/ms → 完成返回：先保留内联值并开放 transition，
+   *   同步提交 readerIn=false / 类名变化，随即清掉内联值，
+   *   让 CSS transition 从当前视觉位置平滑滑到 100%（书架 / 遮罩同理复原）；
+   * - 否则取消：回弹到打开状态。
+   */
+  const finishPopGesture = useCallback(
+    (dx: number, vx: number) => {
+      applyPopFrame(dx)
+      const width = readerLayerRef.current?.clientWidth || window.innerWidth || 1
+      const progress = Math.max(0, Math.min(1, dx / width))
+      const complete = progress > POP_COMPLETE_PROGRESS || vx > POP_COMPLETE_VELOCITY
+
+      if (!complete) {
+        resetPopStyles(true)
+        return
+      }
+
+      if (prefersReducedMotion()) {
+        // 减少动态效果：无过渡直接切换并卸载（无 transitionend 可依赖）
+        restorePopTransitions()
+        clearPopValues()
+        flushSync(() => {
+          handleBack()
+          unmountReader()
+        })
+        return
+      }
+
+      // 先开放 CSS transition 并保留内联值（视觉保持在松手位置）；强制一次样式计算记录起点
+      restorePopTransitions()
+      if (readerLayerRef.current) void readerLayerRef.current.offsetWidth
+      // 同步提交 readerIn=false / 类名变化；此时内联 transform/opacity 仍覆盖类，画面不跳变
+      flushSync(() => handleBack())
+      // 随即清掉内联值：由 CSS transition 从松手位置平滑过渡到类目标值（100% / 书架复位 / 遮罩 0）
+      clearPopValues()
+    },
+    [applyPopFrame, clearPopValues, handleBack, resetPopStyles, restorePopTransitions, unmountReader],
+  )
+
+  // 边缘手势的 window 级跟踪：只有 capture 阶段成功接管的 pointerdown 才会产生 popGestureRef
+  useEffect(() => {
+    const releaseCapture = (pointerId: number) => {
+      const el = readerLayerRef.current
+      if (!el) return
+      try {
+        if (el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId)
+      } catch {
+        /* ignore */
+      }
+    }
+
+    const onPointerMove = (e: PointerEvent) => {
+      const g = popGestureRef.current
+      if (!g || e.pointerId !== g.pointerId) return
+
+      const dt = e.timeStamp - g.lastT
+      if (dt > 0) {
+        const inst = (e.clientX - g.lastX) / dt
+        // 首次采样直接采用瞬时速度，避免 EMA 从 0 起步吃掉快速轻扫
+        g.vx = g.sampled ? g.vx * 0.7 + inst * 0.3 : inst
+        g.sampled = true
+        g.lastX = e.clientX
+        g.lastY = e.clientY
+        g.lastT = e.timeStamp
+      }
+
+      if (g.phase !== 'candidate') {
+        if (g.phase === 'pop') applyPopFrame(e.clientX - g.startX)
+        return
+      }
+
+      const dx = e.clientX - g.startX
+      const dy = e.clientY - g.startY
+      // 明显垂直滑动：放弃候选，不翻页也不返回
+      if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > POP_START_PX) {
+        g.phase = 'abandoned'
+        return
+      }
+      // 水平右滑确认 → 激活 interactive pop
+      if (dx > POP_START_PX && dx > Math.abs(dy) * 1.5) {
+        g.phase = 'pop'
+        applyPopFrame(dx)
+      }
+    }
+
+    const onPointerUp = (e: PointerEvent) => {
+      const g = popGestureRef.current
+      if (!g || e.pointerId !== g.pointerId) return
+      popGestureRef.current = null
+      releaseCapture(e.pointerId)
+      suppressClickRef.current = true
+
+      const dx = e.clientX - g.startX
+      const dy = e.clientY - g.startY
+      // 松手前停顿太久则速度归零，避免「拖完停住再松手」被当成快速轻扫
+      const vx = e.timeStamp - g.lastT <= 120 ? g.vx : 0
+
+      if (g.phase === 'candidate') {
+        // 轻点（总位移 < 10px）：模拟左热区点击翻上一页（尾随原生 click 由 suppress 拦截）
+        if (Math.hypot(dx, dy) < POP_TAP_PX) prev()
+        return
+      }
+      if (g.phase === 'abandoned') return
+
+      finishPopGesture(dx, vx)
+    }
+
+    const onPointerCancel = (e: PointerEvent) => {
+      const g = popGestureRef.current
+      if (!g || e.pointerId !== g.pointerId) return
+      popGestureRef.current = null
+      releaseCapture(e.pointerId)
+      // pointercancel 按取消处理：若已跟手则回弹
+      if (g.phase === 'pop') resetPopStyles(true)
+    }
+
+    const onWindowBlur = () => {
+      const g = popGestureRef.current
+      if (!g) return
+      popGestureRef.current = null
+      releaseCapture(g.pointerId)
+      if (g.phase === 'pop') resetPopStyles(true)
+    }
+
+    window.addEventListener('pointermove', onPointerMove, true)
+    window.addEventListener('pointerup', onPointerUp, true)
+    window.addEventListener('pointercancel', onPointerCancel, true)
+    window.addEventListener('blur', onWindowBlur)
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove, true)
+      window.removeEventListener('pointerup', onPointerUp, true)
+      window.removeEventListener('pointercancel', onPointerCancel, true)
+      window.removeEventListener('blur', onWindowBlur)
+    }
+  }, [applyPopFrame, finishPopGesture, prev, resetPopStyles])
+
+  // 手势进行中若状态变化（返回被外部触发 / 翻页 / 打开设置页等），兜底放弃手势并复位内联样式
+  useEffect(() => {
+    const g = popGestureRef.current
+    if (!g) return
+    if (
+      !readerIn ||
+      selectionMode ||
+      settingsOpen ||
+      settingsIn ||
+      settingsMounted ||
+      g.phase === 'candidate'
+    ) {
+      if (g.phase === 'pop') {
+        resetPopStyles(true)
+        if (!readerIn && prefersReducedMotion()) unmountReader()
+      }
+      g.phase = 'abandoned'
+    }
+  }, [
+    readerIn,
+    selectionMode,
+    settingsOpen,
+    settingsIn,
+    settingsMounted,
+    pageIndex,
+    resetPopStyles,
+    unmountReader,
+  ])
+
+  // capture 阶段接管阅读层左边缘 pointerdown，避免与 MangaViewer 的 stage 手势冲突
+  const handleReaderPointerDownCapture = (e: React.PointerEvent<HTMLDivElement>) => {
+    // 任何新的按下都先清掉上一轮手势遗留的 click 抑制标记
+    suppressClickRef.current = false
+
+    const active = popGestureRef.current
+    if (active) {
+      // 手势进行中又出现新指针（多指）：拦截并放弃当前候选 / 跟手，避免误翻页
+      e.stopPropagation()
+      suppressClickRef.current = true
+      if (active.phase === 'pop') resetPopStyles(true)
+      active.phase = 'abandoned'
+      return
+    }
+
+    if (!readerIn || selectionMode || settingsOpen || settingsIn || settingsMounted) return
+    if (e.button !== 0 || e.isPrimary === false) return
+    if (e.clientX > POP_EDGE_PX) return
+
+    // 工具栏 / 卡片按钮等交互控件不劫持点击；热区仍作为边缘手势起点接管
+    const target = e.target instanceof Element ? e.target : null
+    const interactive = target?.closest(
+      'button, a, input, select, textarea, [role="button"], [role="slider"]',
+    )
+    if (interactive && !interactive.closest('.hotzone')) return
+
+    e.stopPropagation()
+    suppressClickRef.current = true
+    popGestureRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      lastX: e.clientX,
+      lastY: e.clientY,
+      lastT: e.timeStamp,
+      vx: 0,
+      sampled: false,
+      phase: 'candidate',
+    }
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId)
+    } catch {
+      /* 某些环境 / 合成事件不支持指针捕获，window 监听仍可兜底 */
+    }
+  }
+
+  // 被接管手势产生的尾随 click 在 capture 阶段吞掉（避免热区误翻页 / 按钮误触）
+  const handleReaderClickCapture = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!suppressClickRef.current) return
+    suppressClickRef.current = false
+    e.preventDefault()
+    e.stopPropagation()
+  }
 
   // 最近一次裁剪 + 识别文本，供「重新识图并翻译」「重新翻译」复用
   const lastCropRef = useRef<{
@@ -748,21 +1214,33 @@ export default function App() {
       onDrop={handleDrop}
     >
       {/* 导入失败才提示，导入中不再打扰（点击漫画进入时静默解压） */}
-      {importError && <div className="toast toast-error">{importError}</div>}
+      {importError && (
+        <div
+          className={`toast toast-error ${importErrorLeaving ? 'toast-leaving' : ''}`}
+        >
+          {importError}
+        </div>
+      )}
       {screenshotNotice && (
         <div
           className={`toast ${
             screenshotNotice.tone === 'error' ? 'toast-error' : 'toast-success'
-          }`}
+          } ${screenshotNoticeLeaving ? 'toast-leaving' : ''}`}
         >
           {screenshotNotice.text}
         </div>
       )}
 
       {/* ===== 基础层：书架 ===== */}
-      <div className={`nav-layer ${readerIn || settingsIn ? 'nav-layer-back' : ''}`}>
+      <div
+        ref={shelfLayerRef}
+        className={`nav-layer ${readerIn || settingsIn ? 'nav-layer-back' : ''}`}
+      >
         {/* 阅读层推出时压暗书架层 */}
-        <div className={`reader-shade ${readerIn ? 'reader-shade-show' : ''}`} />
+        <div
+          ref={readerShadeRef}
+          className={`reader-shade ${readerIn ? 'reader-shade-show' : ''}`}
+        />
 
         <Toolbar
           hasPages={false}
@@ -824,8 +1302,11 @@ export default function App() {
       {/* ===== 阅读层：iOS 风格 push / pop，与设置页动画一致 ===== */}
       {readerMounted && (
         <div
+          ref={readerLayerRef}
           className={`reader-layer ${readerIn ? (settingsIn ? 'reader-layer-back' : 'reader-layer-open') : ''}`}
           onTransitionEnd={handleReaderTransitionEnd}
+          onPointerDownCapture={handleReaderPointerDownCapture}
+          onClickCapture={handleReaderClickCapture}
         >
           <Toolbar
             hasPages={pages.length > 0}
@@ -845,6 +1326,8 @@ export default function App() {
 
           <MangaViewer
             src={current}
+            prevSrc={pageIndex > 0 ? pages[pageIndex - 1] : undefined}
+            nextSrc={pageIndex < pages.length - 1 ? pages[pageIndex + 1] : undefined}
             pageIndex={pageIndex}
             resetToken={readerNonce}
             selectionMode={selectionMode}
@@ -869,6 +1352,12 @@ export default function App() {
             onNext={next}
             hasPrev={pageIndex > 0}
             hasNext={pageIndex < pages.length - 1}
+          />
+
+          <ReadingProgress
+            pageIndex={pageIndex}
+            totalPages={pages.length}
+            onJump={handleProgressJump}
           />
 
           {/* 移动端底部翻页导航（桌面端隐藏，桌面用顶栏 nav） */}
